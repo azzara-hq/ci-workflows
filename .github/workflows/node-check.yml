@@ -12,6 +12,7 @@
 #       node-modules-cache: true                         # optional: reuse node_modules by lockfile hash (see below)
 #       changed-only: true                               # optional: on a pull request, run only the tests the change touches (see below)
 #       always-run: test/x.test.ts test/y.test.ts         # optional: with changed-only, test files a pull request also runs (see below)
+#       changed-base: main                               # optional: on any event, run only the tests changed against origin/main (see below)
 #       timeout-minutes: 30                              # optional: the job's timeout in minutes; default 15 (see below)
 #       playwright: true                                 # optional: install Playwright's Chromium headless shell for the tests (see below)
 #       test-command: npm run test:nightly               # optional: run this command instead of the test step (see below)
@@ -66,6 +67,12 @@
 # when NO name matches: with several names it drops a non-matching one silently, vitest 4.1.2 measured 2026-11-21). The names then reach
 # vitest as filters (a file runs when its path contains a name), so a path can still select another file that contains it. A blank value
 # (whitespace only) fails the step too. Empty = no step; push, dispatch and schedule runs are unchanged.
+#
+# `changed-base` (string, default empty = nothing changes): a branch name. Set, the run takes the selection on ANY event: fetch-depth 0, `npx vitest
+# run --changed origin/<changed-base>`, then the always-run files, no coverage, and no `npm run test:coverage`. For a push to a batch branch of the
+# per-repo batch release (owner decision 2026-11-30, azzara-spirit docs/principles/testing-cadence.md): the caller passes it on those pushes only, e.g.
+# `changed-base: ${{ startsWith(github.ref, 'refs/heads/batch/') && 'main' || '' }}`. A value that is not a plain branch name fails the step "Choose the
+# test steps".
 #
 # `timeout-minutes` (number, default 15): the check job's timeout-minutes. A product whose full `npm run test:coverage` needs more
 # than 15 minutes on its runner passes a larger value; omit it and the job keeps the 15 minutes it always had.
@@ -124,6 +131,10 @@ on:
         description: "with changed-only: space-separated test files a pull_request also runs (npx vitest run <files>, after the --changed run); empty = no extra step"
         type: string
         default: ""
+      changed-base:
+        description: "empty = as before; set (a branch name, e.g. main) = on ANY event run `vitest run --changed origin/<changed-base>` (no coverage) plus always-run, instead of npm run test:coverage"
+        type: string
+        default: ""
       timeout-minutes:
         description: "The check job's timeout in minutes"
         type: number
@@ -176,7 +187,8 @@ jobs:
         with:
           persist-credentials: false
           # 0 = the whole history, which `vitest --changed origin/<base>` needs; 1 (the checkout default) otherwise. The `!` form: `cond && 0 || 1` would give 1 because 0 is falsy.
-          fetch-depth: ${{ !(inputs.changed-only && github.event_name == 'pull_request') && 1 || 0 }}
+          # changed-base set: 0 on any event (the selection diffs against origin/<changed-base>).
+          fetch-depth: ${{ !((inputs.changed-only && github.event_name == 'pull_request') || inputs.changed-base != '') && 1 || 0 }}
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ inputs.node-version }}
@@ -593,10 +605,37 @@ jobs:
       - name: Give the tests the database
         if: inputs.postgres
         run: echo "DATABASE_URL=postgres://check:check@127.0.0.1:5432/check" >> "$GITHUB_ENV"
-      - name: Tests the pull request changes (vitest --changed, no coverage)
-        if: inputs.test-command == '' && inputs.changed-only && github.event_name == 'pull_request'
+      # Which test steps run, decided in one script that .github/audit-gate/test/test-mode-step.test.mjs runs on every arm: `selection` = the two
+      # steps below (vitest --changed against origin/<base>, then always-run), no coverage; `whole` = npm run test:coverage. changed-base set: selection
+      # on any event, against it (a push to a batch/** branch: the per-repo batch release, owner decision 2026-11-30, azzara-spirit
+      # docs/principles/testing-cadence.md). Else changed-only on a pull_request: selection against the PR's base, as before. Else whole.
+      - name: Choose the test steps (selection or the whole suite)
+        id: test-mode
+        if: inputs.test-command == ''
         env:
-          BASE_REF: ${{ github.base_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGED_ONLY: ${{ inputs.changed-only }}
+          CHANGED_BASE: ${{ inputs.changed-base }}
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CHANGED_BASE" ]; then
+            mode=selection; base=$CHANGED_BASE
+          elif [ "$CHANGED_ONLY" = true ] && [ "$EVENT_NAME" = pull_request ]; then
+            mode=selection; base=$PR_BASE_REF
+          else
+            mode=whole; base=
+          fi
+          if [ "$mode" = selection ] && ! [[ $base =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::no usable base branch to diff against: '$base'"; exit 1
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "test steps: $mode${base:+, diff against origin/$base}"
+      - name: Tests the pull request changes (vitest --changed, no coverage)
+        if: inputs.test-command == '' && steps.test-mode.outputs.mode == 'selection'
+        env:
+          BASE_REF: ${{ steps.test-mode.outputs.base }}
         run: |
           set -euo pipefail
           if ! git rev-parse --verify --quiet "refs/remotes/origin/${BASE_REF}^{commit}" >/dev/null; then
@@ -604,7 +643,7 @@ jobs:
           fi
           npx vitest run --changed "origin/${BASE_REF}"
       - name: Tests the pull request always runs (always-run)
-        if: inputs.test-command == '' && inputs.changed-only && github.event_name == 'pull_request' && inputs.always-run != ''
+        if: inputs.test-command == '' && steps.test-mode.outputs.mode == 'selection' && inputs.always-run != ''
         env:
           ALWAYS_RUN: ${{ inputs.always-run }}
         run: |
@@ -617,7 +656,7 @@ jobs:
           for f in "${files[@]}"; do [ -f "$f" ] || { echo "::error::always-run: $f is not a file in $PWD"; exit 1; }; done
           npx vitest run "${files[@]}"
       - run: npm run test:coverage
-        if: ${{ inputs.test-command == '' && !(inputs.changed-only && github.event_name == 'pull_request') }}
+        if: ${{ inputs.test-command == '' && steps.test-mode.outputs.mode == 'whole' }}
       - name: Tests (the caller's test-command)
         if: inputs.test-command != ''
         env:
