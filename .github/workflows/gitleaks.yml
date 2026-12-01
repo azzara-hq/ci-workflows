@@ -75,3 +75,22 @@ jobs:
           GITLEAKS_LINUX_SHA256: "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c"
       - name: Scan full git history (redacted output)
         run: /tmp/gitleaks git --redact --no-banner --verbose .
+        env:
+          # Empty, so that no GITLEAKS_CONFIG file outranks the config below: measured on gitleaks 8.24.3 (2026-12-01), a key repo gives
+          # exit 1 with GITLEAKS_CONFIG_TOML alone and with GITLEAKS_CONFIG="" added, exit 0 with GITLEAKS_CONFIG=<a default-only file> added.
+          GITLEAKS_CONFIG: ""
+          # The config gitleaks reads from this variable (its file content): its default rules plus the Paperclip credential rule,
+          # because the defaults find none of those keys (measured on 8.24.3, 2026-12-01). The same text is in
+          # hosts/shared/git-hooks/pre-push; hosts/vps-azzara/scripts/tests/suite-coverage/test_gitleaks_config.py keeps the two equal.
+          GITLEAKS_CONFIG_TOML: |
+            title = "azzara gitleaks: defaults plus Paperclip credentials"
+
+            [extend]
+            useDefault = true
+
+            [[rules]]
+            id = "paperclip-credential"
+            description = "Paperclip credential: agent key pcp_<48 hex>, board key pcp_board_<48 hex>, pcp_cli_auth_/pcp_claim_<48 hex>, pcp_invite_<43 base64url>"
+            regex = '''(?i)pcp_(?:(?:board_|cli_auth_|claim_)?[0-9a-f]{48}|invite_[A-Za-z0-9_-]{43})'''
+            keywords = ["pcp_"]
+            tags = ["paperclip", "key"]
