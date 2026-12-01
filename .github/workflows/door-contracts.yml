@@ -10,11 +10,16 @@ name: door-contracts
 #   uses: azzarabe/azzara-infra/.github/workflows/door-contracts.yml@main
 #   secrets: inherit   (org secrets) — or pass the two tokens explicitly.
 #
-# Pull requests that touch contracts/ or this file run it too, so HELM's merge runner sees CI on
-# their head commit (azzara-spirit docs/runbooks/merge-gate.md, "Green checks are read from GitHub").
-# What the probes may do is stated in the test-doors.sh header (401 probes carry no credential
-# except the customer-mail services-token probe, 400 probes stop before a core runs, the only
-# 200 probes are reads); a PR runs its own copy of it.
+# Pull requests that touch contracts/ or this file run job contracts-lint only (bash -n and the pinned
+# shellcheck on contracts/test-doors.sh, no secret), so HELM's merge runner sees CI on their head commit
+# (azzara-spirit docs/runbooks/merge-gate.md, "Green checks are read from GitHub"). Job contracts, the one
+# that holds the two tokens, is skipped on pull_request (security plan F5-3): a PR no longer runs its own
+# copy of test-doors.sh with the tokens. It runs on push to main, the schedule and workflow_dispatch, so a
+# changed contract is asserted live once merged. What the probes may do is stated in the test-doors.sh header
+# (401 probes carry no credential except the customer-mail services-token probe, 400 probes stop before a
+# core runs, the only 200 probes are reads).
+# Called with workflow_call, github.event_name is the CALLER's event: a caller's pull_request run would also
+# skip contracts. No caller was found by GitHub code search (2026-12-02, owners azzarabe and azzara-hq).
 #
 # Runner: azzara-infra's runner on the CI box (label azzara-ci-box, row infra-box of
 # hosts/vps-azzara/owner/ci-runner.sh), owner decision 2026-10-21; GitHub-hosted runners are not used.
@@ -51,9 +56,35 @@ env:
   # sha256 of jq-linux-amd64 of jq-1.8.2 (2267912 bytes): the line in the release's sha256sum.txt and the
   # asset digest in the releases API are equal (both read 2026-10-23).
   JQ_LINUX_AMD64_SHA256: "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f"
+  # The same shellcheck pin as secrets-sync.yml (its header gives the origin of the hash).
+  SHELLCHECK_VERSION: "0.9.0"
+  SHELLCHECK_LINUX_SHA256: "700324c6dd0ebea0117591c6cc9d7350d9c7c5c287acbad7630fa17b1d4d9e2f"
 
 jobs:
+  contracts-lint:
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, azzara-ci-box]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned shellcheck
+        run: |
+          set -euo pipefail
+          asset="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$asset"
+          echo "${SHELLCHECK_LINUX_SHA256}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          python3 -W ignore::DeprecationWarning -m tarfile -e "$RUNNER_TEMP/$asset" "$RUNNER_TEMP"
+          "$RUNNER_TEMP/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" --version
+      - name: bash -n and shellcheck on contracts/test-doors.sh (no secret)
+        run: |
+          set -euo pipefail
+          bash -n contracts/test-doors.sh
+          "$RUNNER_TEMP/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" --severity=style contracts/test-doors.sh
+
   contracts:
+    if: github.event_name != 'pull_request'
     runs-on: [self-hosted, azzara-ci-box]
     steps:
       - uses: actions/checkout@v4
