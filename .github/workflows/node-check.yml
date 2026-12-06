@@ -17,8 +17,8 @@
 #       playwright: true                                 # optional: install Playwright's Chromium headless shell for the tests (see below)
 #       test-command: npm run test:nightly               # optional: run this command instead of the test step (see below)
 #     secrets:                                          # only these two — never `secrets: inherit`
-#       AZZARA_APP_ID: ${{ secrets.AZZARA_APP_ID }}
-#       AZZARA_APP_PRIVATE_KEY: ${{ secrets.AZZARA_APP_PRIVATE_KEY }}
+#       AZZARA_APP_ID: ${{ secrets.AZZARA_CI_READ_APP_ID }}
+#       AZZARA_APP_PRIVATE_KEY: ${{ secrets.AZZARA_CI_READ_APP_PRIVATE_KEY }}
 #
 # `postgres: true` starts a PostgreSQL 16 service and gives the tests DATABASE_URL=postgres://check:check@127.0.0.1:5432/check.
 # node-check also sets NODE_CHECK_POSTGRES=true|false (from that input, separately from DATABASE_URL), so a test can fail
@@ -91,7 +91,7 @@
 # writes the command, so it is as trusted as the caller's own workflow file.
 #
 # The product must have the scripts `typecheck` and `test:coverage` (npm fails on a missing script),
-# commit a package-lock.json in working-directory, and hold AZZARA_APP_ID and AZZARA_APP_PRIVATE_KEY as
+# commit a package-lock.json in working-directory, and hold AZZARA_CI_READ_APP_ID and AZZARA_CI_READ_APP_PRIVATE_KEY as
 # its own repository secrets (azzarabe is a user account: no org secrets).
 name: node-check
 on:
