@@ -15,15 +15,15 @@
 #       node-modules-cache: true                          # optional: reuse node_modules by lockfile hash (as node-check.yml)
 #       image-cache: true                                 # optional: reuse the image's unchanged layers from the Actions cache (see below)
 #     secrets:                                          # only these two — never `secrets: inherit`
-#       AZZARA_APP_ID: ${{ secrets.AZZARA_APP_ID }}
-#       AZZARA_APP_PRIVATE_KEY: ${{ secrets.AZZARA_APP_PRIVATE_KEY }}
+#       AZZARA_APP_ID: ${{ secrets.AZZARA_CI_READ_APP_ID }}
+#       AZZARA_APP_PRIVATE_KEY: ${{ secrets.AZZARA_CI_READ_APP_PRIVATE_KEY }}
 #
 # Contract: a Dockerfile in working-directory that accepts the optional BuildKit secret `gh_token`
 # and the build args BUILD_COMMIT and BUILD_REF, and whose image listens on $PORT. The container gets DATABASE_URL
 # and PORT; container-env adds lines in which ${E2E_SECRET} (random per run) and ${DATABASE_URL}
 # are substituted. e2e-command runs in working-directory with BASE_URL, E2E_CONTAINER and E2E_SECRET set.
-# The product must also: commit a package-lock.json in working-directory; hold AZZARA_APP_ID and
-# AZZARA_APP_PRIVATE_KEY as its own repository secrets (azzarabe is a user account: no org secrets);
+# The product must also: commit a package-lock.json in working-directory; hold AZZARA_CI_READ_APP_ID and
+# AZZARA_CI_READ_APP_PRIVATE_KEY as its own repository secrets (azzarabe is a user account: no org secrets);
 # ship `sh` and GNU grep in the image (the token guard runs inside it) and an ENTRYPOINT that executes
 # its arguments (the migration runs `IMAGE sh -c <migrate-command>`); answer on 127.0.0.1:$PORT under
 # --network host; exclude node_modules and test-results in .dockerignore (npm ci runs in the build
@@ -64,12 +64,13 @@
 # working-directory does not exist yet). With the input off the commit is github.sha and the checkout ref is the default, so the build and the tag are unchanged:
 # the publish step publishes on main only, as before (except that a tag that exists is verified, see Publishing). A caller that sets it must grant this job `packages: write` on pull_request runs.
 #
-# Staging the tested image instead of publishing it (optional, off by default): with stage-image-artifact: true, and only on a
-# push to main or a workflow_dispatch on main, this job does NOT publish. After the end-to-end command passes it saves the
-# image it tested (docker save) and uploads it as the artifact `tested-image-<github.sha>` together with the image Id, so the
-# caller can run this job in parallel with its own checks and publish with publish-tested-image.yml in a later job that `needs:`
-# both. publish-image must then be empty (a guard step fails the job otherwise). With the input off, no step below it runs and
-# the publish step is as before (a tag that exists is verified, see Publishing).
+# Staging the tested image instead of publishing it (optional, off by default): with stage-image-artifact: true, on a push to
+# main or a workflow_dispatch on main, and on a pull_request run where publish-on-pr makes PR_PUBLISH true (a release PR), this
+# job does NOT publish. After the end-to-end command passes it saves the image it tested (docker save) and uploads it as the
+# artifact `tested-image-<rev sha>` together with the image Id (the rev sha: the PR head on such a pull request run, github.sha
+# otherwise), so the caller can run this job in parallel with its own checks and publish with publish-tested-image.yml in a later
+# job that `needs:` both. publish-image must then be empty (a guard step fails the job otherwise). With the input off, no step
+# below it runs and the publish step is as before (a tag that exists is verified, see Publishing).
 #
 # Token guard scope: it greps the FINAL merged filesystem of the image for `x-access-token` or the
 # installation-token shape, and fails closed if the scan cannot complete. It does NOT see a token
@@ -121,11 +122,11 @@ on:
         type: string
         default: ""
       publish-on-pr:
-        description: "true = a pull_request run (not a draft, head branch in this repository) also publishes publish-image:sha-<head sha> after the end-to-end command passes, building the PR head commit; false = as before (main push or dispatch only)"
+        description: "true = a pull_request run (not a draft, head branch in this repository) also publishes publish-image:sha-<head sha> after the end-to-end command passes, building the PR head commit (with stage-image-artifact: stages it as tested-image-<head sha> instead); false = as before (main push or dispatch only)"
         type: boolean
         default: false
       stage-image-artifact:
-        description: "true = do not publish: upload the tested image as the artifact tested-image-<github.sha> for publish-tested-image.yml (main push or dispatch only; publish-image must be empty); false = as before"
+        description: "true = do not publish: upload the tested image as the artifact tested-image-<rev sha> for publish-tested-image.yml (main push or dispatch, or a pull_request run with publish-on-pr, where the rev sha is the PR head; publish-image must be empty); false = as before"
         type: boolean
         default: false
       node-modules-cache:
@@ -330,23 +331,26 @@ jobs:
           BASE_URL: http://127.0.0.1:${{ inputs.app-port }}
           E2E_CONTAINER: e2e-app
         run: sh -c "${E2E_COMMAND}"
-      - name: Save the tested image (stage-image-artifact, main only)
-        if: success() && inputs.stage-image-artifact && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      - name: Save the tested image (stage-image-artifact, main or publish-on-pr)
+        if: success() && inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true')
+        env:
+          REV: ${{ steps.rev.outputs.sha }}
         run: |
           set -euo pipefail
           stage="${RUNNER_TEMP}/tested-image"
           rm -rf "${stage}"
           mkdir -p "${stage}"
           # A tag of its own: the Docker daemon is shared by the box's runners, so no other job's `e2e-app-image` is touched later.
-          docker tag e2e-app-image "tested-${GITHUB_SHA}"
-          docker image inspect "tested-${GITHUB_SHA}" --format '{{.Id}}' > "${stage}/image.id"
-          docker save "tested-${GITHUB_SHA}" | gzip -1 > "${stage}/image.tar.gz"
+          # Named by the commit this run built (step rev): the PR head on a publish-on-pr pull request run, the pushed commit on main.
+          docker tag e2e-app-image "tested-${REV}"
+          docker image inspect "tested-${REV}" --format '{{.Id}}' > "${stage}/image.id"
+          docker save "tested-${REV}" | gzip -1 > "${stage}/image.tar.gz"
           echo "saved: id $(cat "${stage}/image.id"), $(stat -c %s "${stage}/image.tar.gz") bytes gzipped"
-      - name: Upload the tested image (stage-image-artifact, main only)
-        if: success() && inputs.stage-image-artifact && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      - name: Upload the tested image (stage-image-artifact, main or publish-on-pr)
+        if: success() && inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: tested-image-${{ github.sha }}
+          name: tested-image-${{ steps.rev.outputs.sha }}
           path: ${{ runner.temp }}/tested-image
           retention-days: 1
           if-no-files-found: error
@@ -360,6 +364,9 @@ jobs:
           COMMIT: ${{ steps.rev.outputs.sha }}
           REGISTRY_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
+          # The local image to publish, read by the `run:` block below. That block, the step rev and the job's PR_PUBLISH line are
+          # byte-identical in publish-tested-image.yml (pinned by hosts/vps-erp/owner/tests/publish-tested-image.bats): change them together.
+          LOCAL_IMAGE: e2e-app-image
         run: |
           set -euo pipefail
           repo="${IMAGE_NAME#ghcr.io/}"
@@ -418,15 +425,15 @@ jobs:
             exit 1
           fi
           # Everything that can refuse the publication comes before the login and the push.
-          platform="$(docker image inspect e2e-app-image --format '{{.Os}}/{{.Architecture}}' 2>/dev/null || true)"
+          platform="$(docker image inspect "${LOCAL_IMAGE}" --format '{{.Os}}/{{.Architecture}}' 2>/dev/null || true)"
           if [ "${platform}" != "linux/amd64" ]; then
-            echo "::error::e2e-app-image is ${platform:-unreadable}, not linux/amd64; nothing pushed"
+            echo "::error::${LOCAL_IMAGE} is ${platform:-unreadable}, not linux/amd64; nothing pushed"
             exit 1
           fi
-          user="$(docker image inspect e2e-app-image --format '{{.Config.User}}' 2>/dev/null)" || user="unread"
+          user="$(docker image inspect "${LOCAL_IMAGE}" --format '{{.Config.User}}' 2>/dev/null)" || user="unread"
           printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
           trap 'docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"' EXIT
-          docker tag e2e-app-image "${IMAGE_NAME}:${TAG}"
+          docker tag "${LOCAL_IMAGE}" "${IMAGE_NAME}:${TAG}"
           docker push "${IMAGE_NAME}:${TAG}" | tee "${RUNNER_TEMP}/push.log"
           # From here on the image is published: nothing is fatal except a digest that cannot be read at all.
           digest="$(grep -m 1 -oE 'digest: sha256:[0-9a-f]{64}' "${RUNNER_TEMP}/push.log" | cut -d' ' -f2 || true)"
