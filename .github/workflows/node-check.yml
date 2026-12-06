@@ -35,7 +35,7 @@
 #
 # The product owns its scripts; this workflow owns the order and the gates:
 #   npm ci → npm audit --omit=dev --audit-level=high (security.md) → npm run lint --if-present
-#   → npm run typecheck → npm run test:coverage (the threshold lives in the product's script).
+#   → npm run typecheck (skipped with `typecheck: false`) → npm run test:coverage (the threshold lives in the product's script).
 #
 # The audit step has two paths. With no `.nsprc` in working-directory it is `npm audit --omit=dev --audit-level=high`, as security.md says.
 # With a `.nsprc` it runs the pinned better-npm-audit 4.2.1 (`-l high -p --require-expiry --require-notes --max-expiry-days 30`) and a checker,
@@ -85,12 +85,15 @@
 # `test-command` (string, default empty): empty = nothing changes, the test step is the one above. Set, BOTH test steps (`vitest run --changed` and
 # `npm run test:coverage`) are skipped and one step runs the command in working-directory, with the environment the test steps have: NODE_CHECK_POSTGRES
 # (job env) and, with `postgres: true`, DATABASE_URL (written to GITHUB_ENV by "Give the tests the database", which runs before). The audit scan, lint
-# and typecheck still run. For a product whose gate runs a slower suite on a schedule (immo: `npm run test:nightly`, with postgres, postgres-after-install
+# and typecheck (unless `typecheck: false`) still run. For a product whose gate runs a slower suite on a schedule (immo: `npm run test:nightly`, with postgres, postgres-after-install
 # and playwright). The input reaches the step through env (TEST_COMMAND), never through `${{ }}` inside `run:`, and runs as `bash -c "$TEST_COMMAND"`:
 # a child shell parses the string once, as the caller wrote it, and takes no part in this step's own script (eval would run it inside it). The caller
 # writes the command, so it is as trusted as the caller's own workflow file.
 #
-# The product must have the scripts `typecheck` and `test:coverage` (npm fails on a missing script),
+# `typecheck` (boolean, default true): false skips the one step `npm run typecheck` (the caller runs its typecheck in a job of its own). True, or
+# unset, changes nothing. Pinned by .github/audit-gate/test/typecheck-input.test.mjs.
+#
+# The product must have the scripts `typecheck` (unless `typecheck: false`) and `test:coverage` (npm fails on a missing script),
 # commit a package-lock.json in working-directory, and hold AZZARA_CI_READ_APP_ID and AZZARA_CI_READ_APP_PRIVATE_KEY as
 # its own repository secrets (azzarabe is a user account: no org secrets).
 name: node-check
@@ -147,6 +150,10 @@ on:
         description: "empty = the usual test step (vitest --changed or npm run test:coverage); set = skip both and run this command (bash -c) in working-directory, with DATABASE_URL and NODE_CHECK_POSTGRES as the tests have them"
         type: string
         default: ""
+      typecheck:
+        description: "false = skip `npm run typecheck` (the caller runs it in a job of its own)"
+        type: boolean
+        default: true
       runs_on:
         description: 'JSON for the job''s runs-on: a string ("ubuntu-latest") or an array (["self-hosted","azzara-ci"])'
         type: string
@@ -602,6 +609,7 @@ jobs:
           exit "$rc"
       - run: npm run lint --if-present
       - run: npm run typecheck
+        if: ${{ inputs.typecheck }}
       - name: Give the tests the database
         if: inputs.postgres
         run: echo "DATABASE_URL=postgres://check:check@127.0.0.1:5432/check" >> "$GITHUB_ENV"
