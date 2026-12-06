@@ -23,6 +23,9 @@
 # share one Docker daemon): tag check, linux/amd64 check, login, push, digest, summary. A tag that exists is never pushed again:
 # it is verified (built from this commit, linux/amd64) and the step passes, else it fails; so the main run of a commit whose
 # release PR published it passes. hosts/vps-erp/owner/tests/publish-tested-image.bats pins the shared lines (PR_PUBLISH, rev, run).
+# verify-only: true (a main push or a dispatch on main only; any other run fails at its own guard) reads no artifact and pushes
+# nothing: the download and load steps are skipped, and the publish step passes only when the tag sha-<rev sha> exists and is
+# this commit's linux/amd64 image (the verify branch above); an absent tag (404) fails it.
 name: publish-tested-image
 on:
   workflow_call:
@@ -39,6 +42,10 @@ on:
         description: 'JSON for the job''s runs-on: a string ("ubuntu-latest") or an array (["self-hosted","azzara-ci"])'
         type: string
         default: '"ubuntu-latest"'
+      verify-only:
+        description: "true = no artifact is read and nothing is pushed: the existing tag sha-<rev sha> must be this commit's linux/amd64 image; main push or dispatch only"
+        type: boolean
+        default: false
 
 jobs:
   publish:
@@ -53,6 +60,11 @@ jobs:
         run: |
           echo "::error::publish-tested-image runs only on a push to main, a workflow_dispatch on main, or a same-repository pull request that is not a draft with publish-on-pr (ref ${GITHUB_REF}, event ${GITHUB_EVENT_NAME}); nothing published"
           exit 1
+      - name: verify-only runs only on a push to main or a dispatch on main
+        if: ${{ inputs.verify-only && !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
+        run: |
+          echo "::error::verify-only runs only on a push to main or a workflow_dispatch on main (ref ${GITHUB_REF}, event ${GITHUB_EVENT_NAME}); nothing published"
+          exit 1
       - name: The commit this run builds and tags
         id: rev
         working-directory: .
@@ -64,11 +76,13 @@ jobs:
           if [ "${PR_PUBLISH}" = "true" ]; then sha="${PR_HEAD_SHA}"; else sha="${EVENT_SHA}"; fi
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
       - name: Download the tested image
+        if: ${{ !inputs.verify-only }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: tested-image-${{ steps.rev.outputs.sha }}
           path: ${{ runner.temp }}/tested-image
       - name: Load the tested image and compare its Id
+        if: ${{ !inputs.verify-only }}
         env:
           REV: ${{ steps.rev.outputs.sha }}
         run: |
@@ -92,6 +106,7 @@ jobs:
           REGISTRY_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
           LOCAL_IMAGE: tested-${{ steps.rev.outputs.sha }}
+          VERIFY_ONLY: ${{ inputs.verify-only }}
         run: |
           set -euo pipefail
           repo="${IMAGE_NAME#ghcr.io/}"
@@ -126,6 +141,11 @@ jobs:
           fi
           code="$(reg_get -sS -o /dev/null -w '%{http_code}' "https://ghcr.io/v2/${repo}/manifests/${TAG}")"
           echo "tag check: HTTP ${code}"
+          # verify-only (publish-tested-image.yml's input; unset in container-e2e.yml): a tag that does not exist is a failure, never a push.
+          if [ "${VERIFY_ONLY:-false}" = "true" ] && [ "${code}" = "404" ]; then
+            echo "::error::verify-only: ${TAG} does not exist; nothing pushed"
+            exit 1
+          fi
           if [ "${code}" = "200" ]; then
             # The tag exists: the pull request run of this same commit published it. Never push it again; verify instead that the
             # published image was built from this commit (its .build-info "commit", written from BUILD_COMMIT) and is linux/amd64,
