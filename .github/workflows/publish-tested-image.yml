@@ -13,19 +13,28 @@
 #       image: ghcr.io/azzarabe/azzara-template
 #       runs_on: '["self-hosted","azzara-ci-box"]'      # optional, as in container-e2e.yml
 #
-# Contract: the artifact `tested-image-<github.sha>` of the same workflow run holds image.tar.gz (docker save of the tag
-# tested-<github.sha>) and image.id. Fail closed: outside a push to main or a workflow_dispatch on main this job FAILS (it never ends
-# green without publishing), and a missing artifact, an Id mismatch or a platform other than linux/amd64 fails it before any push.
-# The publish step is the one of container-e2e.yml, copied unchanged, except that the local image is named tested-<github.sha> and not e2e-app-image, because the box's runners share one Docker daemon (tag check, linux/amd64 check, login, push, digest, summary);
-# a tag that exists is refused, never pushed again.
+# Contract: the artifact `tested-image-<rev sha>` of the same workflow run holds image.tar.gz (docker save of the tag
+# tested-<rev sha>) and image.id; container-e2e.yml uploads it. The rev sha is computed by the step `rev`, the same step as
+# container-e2e.yml's: the pull request's head commit on a run where PR_PUBLISH holds, github.sha otherwise.
+# Fail closed: outside a push to main, a workflow_dispatch on main, or a pull_request run where PR_PUBLISH holds (input
+# publish-on-pr: true, not a draft, head branch in this repository: a release PR), this job FAILS (it never ends green without
+# publishing), and a missing artifact, an Id mismatch or a platform other than linux/amd64 fails it before any push.
+# The publish step's `run:` block is container-e2e.yml's, byte for byte, with LOCAL_IMAGE=tested-<rev sha> (the box's runners
+# share one Docker daemon): tag check, linux/amd64 check, login, push, digest, summary. A tag that exists is never pushed again:
+# it is verified (built from this commit, linux/amd64) and the step passes, else it fails; so the main run of a commit whose
+# release PR published it passes. hosts/vps-erp/owner/tests/publish-tested-image.bats pins the shared lines (PR_PUBLISH, rev, run).
 name: publish-tested-image
 on:
   workflow_call:
     inputs:
       image:
-        description: "the image name to publish, e.g. ghcr.io/azzarabe/azzara-template; the tag is sha-<github.sha>"
+        description: "the image name to publish, e.g. ghcr.io/azzarabe/azzara-template; the tag is sha-<rev sha> (the PR head with publish-on-pr on a pull request, github.sha otherwise)"
         type: string
         required: true
+      publish-on-pr:
+        description: "true = a pull_request run (not a draft, head branch in this repository) also publishes the image container-e2e.yml staged for the PR head (its publish-on-pr and stage-image-artifact both true); false = main push or dispatch only, as before"
+        type: boolean
+        default: false
       runs_on:
         description: 'JSON for the job''s runs-on: a string ("ubuntu-latest") or an array (["self-hosted","azzara-ci"])'
         type: string
@@ -36,38 +45,53 @@ jobs:
     name: e2e
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 15
+    env:
+      PR_PUBLISH: ${{ github.event_name == 'pull_request' && inputs.publish-on-pr && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
-      - name: Only a push to main or a dispatch on main publishes
-        if: github.ref != 'refs/heads/main' || (github.event_name != 'push' && github.event_name != 'workflow_dispatch')
+      - name: Only a push to main or a dispatch on main, or a release pull request with publish-on-pr, publishes
+        if: ${{ !((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true') }}
         run: |
-          echo "::error::publish-tested-image runs only on a push to main or a workflow_dispatch on main (ref ${GITHUB_REF}, event ${GITHUB_EVENT_NAME}); nothing published"
+          echo "::error::publish-tested-image runs only on a push to main, a workflow_dispatch on main, or a same-repository pull request that is not a draft with publish-on-pr (ref ${GITHUB_REF}, event ${GITHUB_EVENT_NAME}); nothing published"
           exit 1
+      - name: The commit this run builds and tags
+        id: rev
+        working-directory: .
+        env:
+          EVENT_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${PR_PUBLISH}" = "true" ]; then sha="${PR_HEAD_SHA}"; else sha="${EVENT_SHA}"; fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
       - name: Download the tested image
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: tested-image-${{ github.sha }}
+          name: tested-image-${{ steps.rev.outputs.sha }}
           path: ${{ runner.temp }}/tested-image
       - name: Load the tested image and compare its Id
+        env:
+          REV: ${{ steps.rev.outputs.sha }}
         run: |
           set -euo pipefail
           stage="${RUNNER_TEMP}/tested-image"
           [ -s "${stage}/image.id" ] && [ -s "${stage}/image.tar.gz" ] || { echo "::error::the artifact lacks image.id or image.tar.gz"; exit 1; }
-          docker image rm -f "tested-${GITHUB_SHA}" >/dev/null 2>&1 || true
+          docker image rm -f "tested-${REV}" >/dev/null 2>&1 || true
           gunzip -c "${stage}/image.tar.gz" | docker load
-          loaded="$(docker image inspect "tested-${GITHUB_SHA}" --format '{{.Id}}')"
+          loaded="$(docker image inspect "tested-${REV}" --format '{{.Id}}')"
           tested="$(cat "${stage}/image.id")"
           if [ "${loaded}" != "${tested}" ]; then
             echo "::error::the loaded image is ${loaded}, the tested one was ${tested}; nothing pushed"
             exit 1
           fi
           echo "loaded image Id equals the tested image Id: ${loaded}"
-      - name: Publish the tested image (main only)
+      - name: Publish the tested image (main, or a release pull request with publish-on-pr)
         env:
           IMAGE_NAME: ${{ inputs.image }}
-          TAG: sha-${{ github.sha }}
+          TAG: sha-${{ steps.rev.outputs.sha }}
+          COMMIT: ${{ steps.rev.outputs.sha }}
           REGISTRY_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
-          LOCAL_IMAGE: tested-${{ github.sha }}
+          LOCAL_IMAGE: tested-${{ steps.rev.outputs.sha }}
         run: |
           set -euo pipefail
           repo="${IMAGE_NAME#ghcr.io/}"
@@ -103,8 +127,24 @@ jobs:
           code="$(reg_get -sS -o /dev/null -w '%{http_code}' "https://ghcr.io/v2/${repo}/manifests/${TAG}")"
           echo "tag check: HTTP ${code}"
           if [ "${code}" = "200" ]; then
-            echo "::error::${IMAGE_NAME}:${TAG} exists; a tag is never pushed twice"
-            exit 1
+            # The tag exists: the pull request run of this same commit published it. Never push it again; verify instead that the
+            # published image was built from this commit (its .build-info "commit", written from BUILD_COMMIT) and is linux/amd64,
+            # then pass. Any other outcome (unreadable, another commit, another platform) fails the job.
+            printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+            trap 'docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"' EXIT
+            docker pull -q "${IMAGE_NAME}:${TAG}" > /dev/null
+            have_platform="$(docker image inspect "${IMAGE_NAME}:${TAG}" --format '{{.Os}}/{{.Architecture}}' 2>/dev/null || true)"
+            have_commit="$(docker run --rm --entrypoint cat "${IMAGE_NAME}:${TAG}" .build-info 2>/dev/null | jq -er '.commit' 2>/dev/null || true)"
+            if [ "${have_commit}" != "${COMMIT}" ] || [ "${have_platform}" != "linux/amd64" ]; then
+              echo "::error::${IMAGE_NAME}:${TAG} exists but is not this commit's linux/amd64 image (commit read: ${have_commit:-unreadable}, platform: ${have_platform:-unreadable}); nothing pushed"
+              exit 1
+            fi
+            echo "${IMAGE_NAME}:${TAG} already published for commit ${COMMIT}: verified, not pushed again"
+            {
+              echo "### Already published"
+              echo "- image: \`${IMAGE_NAME}:${TAG}\` (built from commit \`${COMMIT}\`, \`${have_platform}\`), verified, not pushed again"
+            } | tee -a "${GITHUB_STEP_SUMMARY}" || echo "::warning::could not write the run summary"
+            exit 0
           elif [ "${code}" != "404" ]; then
             echo "::error::could not tell whether ${IMAGE_NAME}:${TAG} exists (HTTP ${code}); nothing pushed"
             exit 1
@@ -112,7 +152,7 @@ jobs:
           # Everything that can refuse the publication comes before the login and the push.
           platform="$(docker image inspect "${LOCAL_IMAGE}" --format '{{.Os}}/{{.Architecture}}' 2>/dev/null || true)"
           if [ "${platform}" != "linux/amd64" ]; then
-            echo "::error::"${LOCAL_IMAGE}" is ${platform:-unreadable}, not linux/amd64; nothing pushed"
+            echo "::error::${LOCAL_IMAGE} is ${platform:-unreadable}, not linux/amd64; nothing pushed"
             exit 1
           fi
           user="$(docker image inspect "${LOCAL_IMAGE}" --format '{{.Config.User}}' 2>/dev/null)" || user="unread"
@@ -145,6 +185,7 @@ jobs:
           } | tee -a "${GITHUB_STEP_SUMMARY}" || echo "::warning::could not write the run summary"
       - name: Remove the local image tags
         if: always()
-        run: docker image rm -f "tested-${GITHUB_SHA}" "${IMAGE_NAME}:sha-${GITHUB_SHA}" >/dev/null 2>&1 || true
+        run: docker image rm -f "tested-${REV}" "${IMAGE_NAME}:sha-${REV}" >/dev/null 2>&1 || true
         env:
           IMAGE_NAME: ${{ inputs.image }}
+          REV: ${{ steps.rev.outputs.sha }}
