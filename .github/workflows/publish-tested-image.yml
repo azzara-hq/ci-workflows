@@ -141,7 +141,7 @@ jobs:
           fi
           code="$(reg_get -sS -o /dev/null -w '%{http_code}' "https://ghcr.io/v2/${repo}/manifests/${TAG}")"
           echo "tag check: HTTP ${code}"
-          # verify-only (publish-tested-image.yml's input; unset in container-e2e.yml): a tag that does not exist is a failure, never a push.
+          # verify-only (an input of publish-tested-image.yml and of container-e2e.yml): a tag that does not exist is a failure, never a push.
           if [ "${VERIFY_ONLY:-false}" = "true" ] && [ "${code}" = "404" ]; then
             echo "::error::verify-only: ${TAG} does not exist; nothing pushed"
             exit 1
