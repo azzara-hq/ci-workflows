@@ -72,6 +72,13 @@
 # job that `needs:` both. publish-image must then be empty (a guard step fails the job otherwise). With the input off, no step
 # below it runs and the publish step is as before (a tag that exists is verified, see Publishing).
 #
+# Verifying instead of building (optional, off by default; infra batch 2, D3b): with verify-only: true, on a push to main or a
+# workflow_dispatch on main only (a guard step fails any other run), and with publish-image set (a second guard fails it empty), the
+# job builds, tests and pushes nothing: every step from the checkout to the upload of the staged image is skipped, and the publish
+# step only checks that <publish-image>:sha-<github.sha> exists, was built from this commit and is linux/amd64 (a 404 fails, as in
+# publish-tested-image.yml's verify-only). The publish step then runs in `.`, because the checkout that creates working-directory did
+# not run; with the input off it runs in working-directory, as before. The postgres service still starts (it is the job's).
+#
 # Token guard scope: it greps the FINAL merged filesystem of the image for `x-access-token` or the
 # installation-token shape, and fails closed if the scan cannot complete. It does NOT see a token
 # written and deleted in a later layer, files containing a NUL byte, or directories named proc, sys or
@@ -123,6 +130,10 @@ on:
         default: ""
       publish-on-pr:
         description: "true = a pull_request run (not a draft, head branch in this repository) also publishes publish-image:sha-<head sha> after the end-to-end command passes, building the PR head commit (with stage-image-artifact: stages it as tested-image-<head sha> instead); false = as before (main push or dispatch only)"
+        type: boolean
+        default: false
+      verify-only:
+        description: "true = build and test nothing: on a main push or dispatch only, with publish-image set, verify that publish-image:sha-<github.sha> exists, was built from this commit and is linux/amd64 (a 404 fails); false = as before"
         type: boolean
         default: false
       stage-image-artifact:
@@ -178,6 +189,18 @@ jobs:
         run: |
           echo "::error::stage-image-artifact is true and publish-image is set: the image would be published twice. Unset publish-image; publish-tested-image.yml publishes the staged image."
           exit 1
+      - name: verify-only runs only on a push to main or a dispatch on main
+        if: ${{ inputs.verify-only && !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) }}
+        working-directory: .
+        run: |
+          echo "::error::verify-only runs only on a push to main or a workflow_dispatch on main (ref ${GITHUB_REF}, event ${GITHUB_EVENT_NAME}); nothing published"
+          exit 1
+      - name: verify-only needs publish-image
+        if: ${{ inputs.verify-only && inputs.publish-image == '' }}
+        working-directory: .
+        run: |
+          echo "::error::verify-only is true and publish-image is empty: there is no tag to verify"
+          exit 1
       - name: The commit this run builds and tags
         id: rev
         working-directory: .
@@ -189,16 +212,18 @@ jobs:
           if [ "${PR_PUBLISH}" = "true" ]; then sha="${PR_HEAD_SHA}"; else sha="${EVENT_SHA}"; fi
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.verify-only }}
         with:
           ref: ${{ env.PR_PUBLISH == 'true' && steps.rev.outputs.sha || '' }}
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: ${{ !inputs.verify-only }}
         with:
           node-version: ${{ inputs.node-version }}
           cache: "npm"
           cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        if: inputs.private-repos != ''
+        if: ${{ inputs.private-repos != '' && !inputs.verify-only }}
         id: app-token
         with:
           app-id: ${{ secrets.AZZARA_APP_ID }}
@@ -207,14 +232,14 @@ jobs:
           repositories: ${{ inputs.private-repos }}
           permission-contents: read
       - name: Configure git auth for the private @azzara/* packages
-        if: inputs.private-repos != ''
+        if: ${{ inputs.private-repos != '' && !inputs.verify-only }}
         env:
           GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           git config --global url."https://x-access-token:${GH_APP_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
           git config --global --add url."https://x-access-token:${GH_APP_TOKEN}@github.com/".insteadOf "https://github.com/"
       - name: node_modules cache key
-        if: inputs.node-modules-cache
+        if: ${{ inputs.node-modules-cache && !inputs.verify-only }}
         id: nm-key
         env:
           LOCK_HASH: ${{ hashFiles(format('{0}/package-lock.json', inputs.working-directory)) }}
@@ -223,32 +248,32 @@ jobs:
           if [ -z "${LOCK_HASH}" ]; then echo "::error::no package-lock.json to key node_modules on"; exit 1; fi
           echo "key=node-modules-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p process.version)-${LOCK_HASH}" >> "$GITHUB_OUTPUT"
       - name: Restore node_modules (exact key only)
-        if: inputs.node-modules-cache
+        if: ${{ inputs.node-modules-cache && !inputs.verify-only }}
         id: nm-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ inputs.working-directory }}/node_modules
           key: ${{ steps.nm-key.outputs.key }}
       - name: npm ci
-        if: steps.nm-cache.outputs.cache-hit != 'true'
+        if: ${{ steps.nm-cache.outputs.cache-hit != 'true' && !inputs.verify-only }}
         run: npm ci
       - name: Save node_modules
-        if: inputs.node-modules-cache && steps.nm-cache.outputs.cache-hit != 'true'
+        if: ${{ inputs.node-modules-cache && steps.nm-cache.outputs.cache-hit != 'true' && !inputs.verify-only }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ inputs.working-directory }}/node_modules
           key: ${{ steps.nm-key.outputs.key }}
       - name: Install Playwright Chromium
-        if: inputs.playwright && inputs.playwright-with-deps
+        if: ${{ inputs.playwright && inputs.playwright-with-deps && !inputs.verify-only }}
         run: npx playwright install --with-deps chromium
       - name: Install Playwright Chromium (without root)
-        if: inputs.playwright && !inputs.playwright-with-deps
+        if: ${{ inputs.playwright && !inputs.playwright-with-deps && !inputs.verify-only }}
         run: npx playwright install chromium
       - name: Set up buildx (image-cache)
-        if: inputs.image-cache
+        if: ${{ inputs.image-cache && !inputs.verify-only }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the image with the layer cache (image-cache; private packages only as a BuildKit secret)
-        if: inputs.image-cache
+        if: ${{ inputs.image-cache && !inputs.verify-only }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -264,7 +289,7 @@ jobs:
           cache-from: type=gha,scope=e2e-image
           cache-to: type=gha,scope=e2e-image,mode=max,ignore-error=true
       - name: Build the image (private packages only as a BuildKit secret)
-        if: ${{ !inputs.image-cache }}
+        if: ${{ !inputs.image-cache && !inputs.verify-only }}
         env:
           GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           BUILD_COMMIT: ${{ steps.rev.outputs.sha }}
@@ -277,6 +302,7 @@ jobs:
             docker build --build-arg BUILD_COMMIT="${BUILD_COMMIT}" --build-arg BUILD_REF="${BUILD_REF}" -t e2e-app-image .
           fi
       - name: The image's final filesystem carries no token
+        if: ${{ !inputs.verify-only }}
         run: |
           set +e
           found="$(docker run --rm --user root --entrypoint sh e2e-app-image -c 'grep -rIlE "x-access-token|ghs_[A-Za-z0-9._-]{20,}" / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev')"
@@ -293,6 +319,7 @@ jobs:
           fi
           echo "token scan: no token in the image"
       - name: Container environment
+        if: ${{ !inputs.verify-only }}
         env:
           CONTAINER_ENV: ${{ inputs.container-env }}
         run: |
@@ -309,13 +336,15 @@ jobs:
             printf '%s\n' "${CONTAINER_ENV}" | envsubst '${E2E_SECRET} ${DATABASE_URL}'
           } | sed '/^$/d' > "${RUNNER_TEMP}/e2e.env"
       - name: Migrate
-        if: inputs.migrate-command != ''
+        if: ${{ inputs.migrate-command != '' && !inputs.verify-only }}
         env:
           MIGRATE_COMMAND: ${{ inputs.migrate-command }}
         run: timeout 300 docker run --rm --network host --env-file "${RUNNER_TEMP}/e2e.env" e2e-app-image sh -c "${MIGRATE_COMMAND}"
       - name: Start the container
+        if: ${{ !inputs.verify-only }}
         run: docker run -d --name e2e-app --network host --env-file "${RUNNER_TEMP}/e2e.env" e2e-app-image
       - name: Wait for health
+        if: ${{ !inputs.verify-only }}
         env:
           HEALTH_PATH: ${{ inputs.health-path }}
         run: |
@@ -326,13 +355,14 @@ jobs:
           echo "::error::no healthy answer on ${HEALTH_PATH} within 60 s"
           exit 1
       - name: End-to-end
+        if: ${{ !inputs.verify-only }}
         env:
           E2E_COMMAND: ${{ inputs.e2e-command }}
           BASE_URL: http://127.0.0.1:${{ inputs.app-port }}
           E2E_CONTAINER: e2e-app
         run: sh -c "${E2E_COMMAND}"
       - name: Save the tested image (stage-image-artifact, main or publish-on-pr)
-        if: success() && inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true')
+        if: ${{ success() && inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true') && !inputs.verify-only }}
         env:
           REV: ${{ steps.rev.outputs.sha }}
         run: |
@@ -347,7 +377,7 @@ jobs:
           docker save "tested-${REV}" | gzip -1 > "${stage}/image.tar.gz"
           echo "saved: id $(cat "${stage}/image.id"), $(stat -c %s "${stage}/image.tar.gz") bytes gzipped"
       - name: Upload the tested image (stage-image-artifact, main or publish-on-pr)
-        if: success() && inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true')
+        if: ${{ success() && inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true') && !inputs.verify-only }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tested-image-${{ steps.rev.outputs.sha }}
@@ -358,7 +388,10 @@ jobs:
           overwrite: true
       - name: Publish the tested image (main, or a same-repository pull request with publish-on-pr)
         if: success() && inputs.publish-image != '' && !inputs.stage-image-artifact && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || env.PR_PUBLISH == 'true')
+        # Under verify-only the checkout did not run, so working-directory may not exist: `.` then; with the input off, the job default as before.
+        working-directory: ${{ inputs.verify-only && '.' || inputs.working-directory }}
         env:
+          VERIFY_ONLY: ${{ inputs.verify-only }}
           IMAGE_NAME: ${{ inputs.publish-image }}
           TAG: sha-${{ steps.rev.outputs.sha }}
           COMMIT: ${{ steps.rev.outputs.sha }}
@@ -401,7 +434,7 @@ jobs:
           fi
           code="$(reg_get -sS -o /dev/null -w '%{http_code}' "https://ghcr.io/v2/${repo}/manifests/${TAG}")"
           echo "tag check: HTTP ${code}"
-          # verify-only (publish-tested-image.yml's input; unset in container-e2e.yml): a tag that does not exist is a failure, never a push.
+          # verify-only (an input of publish-tested-image.yml and of container-e2e.yml): a tag that does not exist is a failure, never a push.
           if [ "${VERIFY_ONLY:-false}" = "true" ] && [ "${code}" = "404" ]; then
             echo "::error::verify-only: ${TAG} does not exist; nothing pushed"
             exit 1
