@@ -42,7 +42,8 @@
 # no layer survives on the runner and the Actions cache is the only place the layers can wait. What can hit: the layers whose
 # inputs did not change, in the Dockerfile of azzara-template the apt install and `npm ci` of the deps stage (keyed by
 # package.json and package-lock.json); the build stage re-runs when the sources change. A failed cache export does not fail the
-# job (ignore-error). Only for private callers: the exported layers (mode=max) hold the private packages' installed code and the
+# job (ignore-error). A pull_request run reads the cache and exports nothing (no cache-to); a run of any other event (a push,
+# a workflow_dispatch) exports as before. Only for private callers: the exported layers (mode=max) hold the private packages' installed code and the
 # sources, in this repository's Actions cache; the token guard below scans only the final image, not these layers. With the
 # input off, the step `docker build` below is exactly as it was and no step of this paragraph runs.
 #
@@ -138,7 +139,7 @@ on:
         type: boolean
         default: true
       playwright-with-deps:
-        description: "true = npx playwright install --with-deps chromium (needs root, for apt); false = npx playwright install chromium, without --with-deps"
+        description: "true = npx playwright install --with-deps chromium (needs root, for apt); false = npx playwright install --only-shell chromium (the headless shell only), without --with-deps"
         type: boolean
         default: true
       results-path:
@@ -291,7 +292,7 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Install Playwright Chromium (without root)
         if: ${{ inputs.playwright && !inputs.playwright-with-deps && !inputs.verify-only }}
-        run: npx playwright install chromium
+        run: npx playwright install --only-shell chromium
       - name: Set up buildx (image-cache)
         if: ${{ inputs.image-cache && !inputs.verify-only }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -382,9 +383,11 @@ jobs:
             BUILD_COMMIT=${{ steps.rev.outputs.sha }}
             BUILD_REF=${{ github.ref_name }}
           secret-envs: ${{ steps.app-token.outputs.token != '' && 'gh_token=GH_APP_TOKEN' || '' }}
-          # image-cache-dir empty: the type=gha strings, as before. Set: the step lc's (empty on a run that may not read or write the kept layers: no flag, no cache)
+          # image-cache-dir empty: cache-from the type=gha string on every run; cache-to the type=gha string on every run but a pull_request one, which reads
+          # the cache and exports nothing (empty: no flag; the export took 103.3 s in immo-plateforme job 155398930471, BuildKit step #37). Set: the step lc's
+          # (empty on a run that may not read or write the kept layers: no flag, no cache), as before.
           cache-from: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image' || steps.lc.outputs.from }}
-          cache-to: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image,mode=max,ignore-error=true' || steps.lc.outputs.to }}
+          cache-to: ${{ (inputs.image-cache-dir == '' && github.event_name != 'pull_request' && 'type=gha,scope=e2e-image,mode=max,ignore-error=true') || (inputs.image-cache-dir != '' && steps.lc.outputs.to) || '' }}
       - name: Build the image (private packages only as a BuildKit secret)
         if: ${{ !inputs.image-cache && !inputs.verify-only }}
         env:
