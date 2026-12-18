@@ -46,6 +46,25 @@
 # sources, in this repository's Actions cache; the token guard below scans only the final image, not these layers. With the
 # input off, the step `docker build` below is exactly as it was and no step of this paragraph runs.
 #
+# image-cache-dir (optional, empty by default; with image-cache only; the owner's exception to the infra freeze of 2026-12-18, the I7 risk accepted):
+# a directory of the runner that keeps the layers between jobs (cache type=local) instead of the Actions cache: on the CI box the row's
+# <home>/buildcache, which the row's clean.sh keeps across jobs and empties above the row's BUILD_CACHE_MB (ci-runner.sh). Every job of the row
+# can write that directory, so nothing in it is trusted by its place:
+#   - only a push or a dispatch on main, or a release PR run (PR_PUBLISH true, head branch batch/**), reads or writes it; any other run builds
+#     with no layer cache (no flag) and does not touch it;
+#   - such a run reads the generation <dir>/<D> only when D is the sha256 of its index.json, D comes from a record that a trusted run saved in
+#     the Actions cache (a pull_request run can write it only in its own pull request's scope: GitHub's cache scoping, documented, NOT MEASURED),
+#     and every blob has the sha256 it is named by; anything else in a generation (a link, a special file, a name an export does not write) and it
+#     is not read. Everything but that generation is removed before the build;
+#   - the build exports into <dir>/.new-<run>, made before it (a dest that cannot be made fails a build, ignore-error or not); after the token guard
+#     passes, that export is kept as <dir>/<its D> only when it verifies the same way and no layer holds a token (each layer unpacked and grepped
+#     with the guard's pattern); then its D is saved as the record. Every failure of these steps leaves the job as it was (continue-on-error):
+#     the cost is a build without kept layers.
+# What stays possible (the risk the owner accepted): a job of the row can delete or fill the directory (the next trusted build has no layers,
+# the cap of clean.sh empties it); a trusted run itself (a release PR's code before its review, or main) can keep layers that a later trusted
+# build reuses. NOT MEASURED: whether BuildKit checks a blob's digest when it imports a local cache (the check above does it before), and the
+# docker-container driver's export layout (measured with the docker driver: buildx v0.39.1, BuildKit v0.35.0).
+#
 # Publishing (optional): with publish-image set (e.g. ghcr.io/azzarabe/azzara-template), and only on a push to main or a
 # workflow_dispatch on main, the image this job tested is pushed as <publish-image>:sha-<github.sha> after the end-to-end
 # command passes — the tested bytes, not a rebuild, linux/amd64. A tag that exists is never pushed again: it is verified (built from this commit, linux/amd64) and the step passes, else it fails. The
@@ -148,6 +167,10 @@ on:
         description: "true = build the image with docker/build-push-action and the Actions cache (type=gha) for its layers; false = docker build every run, as before"
         type: boolean
         default: false
+      image-cache-dir:
+        description: "With image-cache: a directory of the runner (the CI box's <row home>/buildcache, ci-runner.sh column BUILD_CACHE_MB) that keeps the layers between jobs (type=local) instead of the Actions cache, read and written only on a push or dispatch on main and on a release PR run (PR_PUBLISH, head batch/**), a generation read only when every file has the sha256 it is named by; empty = type=gha, as before"
+        type: string
+        default: ""
       runs_on:
         description: 'JSON for the job''s runs-on: a string ("ubuntu-latest") or an array (["self-hosted","azzara-ci"])'
         type: string
@@ -272,6 +295,79 @@ jobs:
       - name: Set up buildx (image-cache)
         if: ${{ inputs.image-cache && !inputs.verify-only }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # image-cache-dir (see the header): the record names the generation the last trusted run kept; it lives in the Actions cache, which a
+      # pull_request run cannot write for main or for another pull request (GitHub's cache scoping), not in the directory, which every job of the row can write.
+      - name: Kept build layers, restore the record (image-cache-dir, main or a release PR)
+        if: ${{ inputs.image-cache && inputs.image-cache-dir != '' && ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (env.PR_PUBLISH == 'true' && startsWith(github.head_ref, 'batch/'))) && !inputs.verify-only }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/e2e-image-local-record
+          key: e2e-image-local-record-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: e2e-image-local-record-
+      - name: Kept build layers, check the recorded generation (image-cache-dir)
+        id: lc
+        if: ${{ inputs.image-cache && inputs.image-cache-dir != '' && !inputs.verify-only }}
+        continue-on-error: true
+        working-directory: .
+        env:
+          CACHE_DIR: ${{ inputs.image-cache-dir }}
+          TRUSTED: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (env.PR_PUBLISH == 'true' && startsWith(github.head_ref, 'batch/')) }}
+          RECORD: ${{ runner.temp }}/e2e-image-local-record/digest
+        run: |
+          set +e
+          # verify_gen DIR SHA256 (byte-identical in the step keep below): 0 when DIR is a real directory that holds only what a type=local cache export writes
+          # (index.json, oci-layout, an empty cache.lock, an empty ingest, empty files in ingest-locks, blobs/sha256/<64 hex>), no link and no special file,
+          # its index.json of sha256 SHA256 and each blob of the sha256 it is named by; else 1, the reason in why.
+          verify_gen() {
+            local g=$1 want=$2 x f n=0
+            why=""
+            if [ ! -d "$g" ] || [ -L "$g" ]; then why="$g is not a real directory"; return 1; fi
+            x=$(cd -- "$g" && find . -mindepth 1 -regextype posix-extended ! \( \( \( -path ./index.json -o -path ./oci-layout \) -type f \) -o \( -path ./cache.lock -type f -empty \) -o \( \( -path ./ingest -o -path ./ingest-locks -o -path ./blobs -o -path ./blobs/sha256 \) -type d \) -o \( -regex '\./ingest-locks/[^/]+' -type f -empty \) -o \( -regex '\./blobs/sha256/[0-9a-f]{64}' -type f \) \) -print -quit) || { why="cannot list $g"; return 1; }
+            if [ -n "$x" ]; then why="$g holds what a cache export does not write: $x"; return 1; fi
+            if [ ! -f "$g/index.json" ] || [ ! -f "$g/oci-layout" ] || [ ! -d "$g/blobs/sha256" ]; then why="$g lacks index.json, oci-layout or blobs/sha256"; return 1; fi
+            x=$(cat -- "$g/oci-layout") || { why="cannot read $g/oci-layout"; return 1; }
+            if [ "$x" != '{"imageLayoutVersion":"1.0.0"}' ]; then why="$g/oci-layout is not the OCI layout 1.0.0"; return 1; fi
+            x=$(sha256sum -- "$g/index.json") || { why="cannot read $g/index.json"; return 1; }
+            if [ "${x%% *}" != "$want" ]; then why="the sha256 of $g/index.json is ${x%% *}, the record says $want"; return 1; fi
+            : >"$RUNNER_TEMP/e2e-image-blobs.sha256" || { why="cannot write in $RUNNER_TEMP"; return 1; }
+            for f in "$g"/blobs/sha256/*; do
+              [ -f "$f" ] || continue
+              printf '%s  %s\n' "${f##*/}" "$f" >>"$RUNNER_TEMP/e2e-image-blobs.sha256"; n=$((n + 1))
+            done
+            if [ "$n" = 0 ]; then why="$g has no blob"; return 1; fi
+            sha256sum --check --quiet --strict "$RUNNER_TEMP/e2e-image-blobs.sha256" >/dev/null 2>&1 || { why="a blob of $g is not of the sha256 it is named by"; return 1; }
+            return 0
+          }
+          from=""; to=""; new=""; used=""
+          if [ "${TRUSTED}" != "true" ]; then
+            echo "kept build layers: this run is neither a push or dispatch on main nor a release PR (PR_PUBLISH, head batch/**): no kept layer is read or written, the image builds without a layer cache"
+          elif [ ! -d "${CACHE_DIR}" ] || [ -L "${CACHE_DIR}" ]; then
+            echo "::warning::kept build layers: ${CACHE_DIR} is missing or not a real directory: the image builds without a layer cache"
+          else
+            d=""
+            if [ -f "${RECORD}" ] && [ ! -L "${RECORD}" ]; then read -r d <"${RECORD}"; fi
+            if ! [[ $d =~ ^[0-9a-f]{64}$ ]]; then
+              echo "kept build layers: no record of a kept generation (none saved yet, or not restored): no kept layer is read"
+            elif verify_gen "${CACHE_DIR}/$d" "$d"; then
+              used=$d; from="type=local,src=${CACHE_DIR}/$d"
+              echo "kept build layers: generation $d verified (index.json and every blob of the sha256 they are named by): read by this build"
+            else
+              echo "::warning::kept build layers: generation $d not read: ${why}"
+            fi
+            # everything but the generation read is removed before the build (an earlier run's leftovers, what another job put there): the disk holds at most two generations
+            find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 ! -name "${used:-.}" -exec chmod -R u+rwx -- {} + 2>/dev/null
+            find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 ! -name "${used:-.}" -exec rm -rf --one-file-system -- {} + 2>/dev/null
+            # the export's directory exists before the build: a dest that cannot be created fails the build before it starts, ignore-error or not (measured: buildx v0.39.1, docker driver)
+            new="${CACHE_DIR}/.new-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            if mkdir -m 0700 -- "$new"; then
+              to="type=local,dest=$new,mode=max,ignore-error=true"
+            else
+              echo "::warning::kept build layers: cannot make $new: this build's layers are not kept"; new=""
+            fi
+          fi
+          { echo "from=$from"; echo "to=$to"; echo "new=$new"; echo "used=$used"; } >>"${GITHUB_OUTPUT}"
+          exit 0
       - name: Build the image with the layer cache (image-cache; private packages only as a BuildKit secret)
         if: ${{ inputs.image-cache && !inputs.verify-only }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -286,8 +382,9 @@ jobs:
             BUILD_COMMIT=${{ steps.rev.outputs.sha }}
             BUILD_REF=${{ github.ref_name }}
           secret-envs: ${{ steps.app-token.outputs.token != '' && 'gh_token=GH_APP_TOKEN' || '' }}
-          cache-from: type=gha,scope=e2e-image
-          cache-to: type=gha,scope=e2e-image,mode=max,ignore-error=true
+          # image-cache-dir empty: the type=gha strings, as before. Set: the step lc's (empty on a run that may not read or write the kept layers: no flag, no cache)
+          cache-from: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image' || steps.lc.outputs.from }}
+          cache-to: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image,mode=max,ignore-error=true' || steps.lc.outputs.to }}
       - name: Build the image (private packages only as a BuildKit secret)
         if: ${{ !inputs.image-cache && !inputs.verify-only }}
         env:
@@ -318,6 +415,95 @@ jobs:
             exit 1
           fi
           echo "token scan: no token in the image"
+      - name: Kept build layers, keep this build's generation (image-cache-dir)
+        id: keep
+        if: ${{ success() && steps.lc.outputs.new != '' && !inputs.verify-only }}
+        continue-on-error: true
+        working-directory: .
+        env:
+          CACHE_DIR: ${{ inputs.image-cache-dir }}
+          NEW: ${{ steps.lc.outputs.new }}
+          USED: ${{ steps.lc.outputs.used }}
+          RECORD_DIR: ${{ runner.temp }}/e2e-image-local-record
+        run: |
+          set +e
+          # verify_gen DIR SHA256 (byte-identical in the step lc above): 0 when DIR is a real directory that holds only what a type=local cache export writes
+          # (index.json, oci-layout, an empty cache.lock, an empty ingest, empty files in ingest-locks, blobs/sha256/<64 hex>), no link and no special file,
+          # its index.json of sha256 SHA256 and each blob of the sha256 it is named by; else 1, the reason in why.
+          verify_gen() {
+            local g=$1 want=$2 x f n=0
+            why=""
+            if [ ! -d "$g" ] || [ -L "$g" ]; then why="$g is not a real directory"; return 1; fi
+            x=$(cd -- "$g" && find . -mindepth 1 -regextype posix-extended ! \( \( \( -path ./index.json -o -path ./oci-layout \) -type f \) -o \( -path ./cache.lock -type f -empty \) -o \( \( -path ./ingest -o -path ./ingest-locks -o -path ./blobs -o -path ./blobs/sha256 \) -type d \) -o \( -regex '\./ingest-locks/[^/]+' -type f -empty \) -o \( -regex '\./blobs/sha256/[0-9a-f]{64}' -type f \) \) -print -quit) || { why="cannot list $g"; return 1; }
+            if [ -n "$x" ]; then why="$g holds what a cache export does not write: $x"; return 1; fi
+            if [ ! -f "$g/index.json" ] || [ ! -f "$g/oci-layout" ] || [ ! -d "$g/blobs/sha256" ]; then why="$g lacks index.json, oci-layout or blobs/sha256"; return 1; fi
+            x=$(cat -- "$g/oci-layout") || { why="cannot read $g/oci-layout"; return 1; }
+            if [ "$x" != '{"imageLayoutVersion":"1.0.0"}' ]; then why="$g/oci-layout is not the OCI layout 1.0.0"; return 1; fi
+            x=$(sha256sum -- "$g/index.json") || { why="cannot read $g/index.json"; return 1; }
+            if [ "${x%% *}" != "$want" ]; then why="the sha256 of $g/index.json is ${x%% *}, the record says $want"; return 1; fi
+            : >"$RUNNER_TEMP/e2e-image-blobs.sha256" || { why="cannot write in $RUNNER_TEMP"; return 1; }
+            for f in "$g"/blobs/sha256/*; do
+              [ -f "$f" ] || continue
+              printf '%s  %s\n' "${f##*/}" "$f" >>"$RUNNER_TEMP/e2e-image-blobs.sha256"; n=$((n + 1))
+            done
+            if [ "$n" = 0 ]; then why="$g has no blob"; return 1; fi
+            sha256sum --check --quiet --strict "$RUNNER_TEMP/e2e-image-blobs.sha256" >/dev/null 2>&1 || { why="a blob of $g is not of the sha256 it is named by"; return 1; }
+            return 0
+          }
+          # scan_gen DIR: 0 when no blob of DIR holds a token, read as the token guard above reads the image (grep -rIlE, its pattern): each gzip blob is a
+          # layer, unpacked alone into RUNNER_TEMP and grepped, then removed; each other blob must be JSON (the index, manifests, configs) and is grepped as it is.
+          # 1 (the reason in why) when one matches, cannot be read, or is neither. A blob whose name is also a blob of the generation read (USED) is skipped:
+          # verify_gen proved, here for DIR and in the step lc for USED, that each blob is of the sha256 it is named by, so both hold the same bytes, scanned when USED was kept.
+          scan_gen() {
+            local f s="$RUNNER_TEMP/e2e-layer-scan" c found rc
+            why=""
+            for f in "$1"/blobs/sha256/*; do
+              if [ -n "${USED}" ] && [ -f "${CACHE_DIR}/${USED}/blobs/sha256/${f##*/}" ] && [ ! -L "${CACHE_DIR}/${USED}/blobs/sha256/${f##*/}" ]; then continue; fi
+              rm -rf --one-file-system -- "$s"; mkdir -p -- "$s" || { why="cannot make $s"; return 1; }
+              if gzip -t -- "$f" 2>/dev/null; then
+                tar -xzf "$f" -C "$s" --no-same-owner 2>/dev/null || { why="cannot unpack the layer ${f##*/}"; return 1; }
+                chmod -R u+rwX -- "$s" 2>/dev/null
+                found=$(grep -rIlE "x-access-token|ghs_[A-Za-z0-9._-]{20,}" "$s"); rc=$?
+              else
+                c=""; IFS= read -r -n 1 c <"$f"
+                if [ "$c" != "{" ]; then why="the blob ${f##*/} is neither a gzip layer nor JSON"; return 1; fi
+                found=$(grep -lE "x-access-token|ghs_[A-Za-z0-9._-]{20,}" "$f"); rc=$?
+              fi
+              rm -rf --one-file-system -- "$s"
+              if [ "$rc" = 0 ]; then why="the blob ${f##*/} holds a token (in: ${found//$'\n'/, })"; return 1; fi
+              if [ "$rc" != 1 ]; then why="the token scan of the blob ${f##*/} did not complete (grep exit $rc)"; return 1; fi
+            done
+            return 0
+          }
+          drop() { echo "::warning::kept build layers: this build's layers are not kept: $1"; chmod -R u+rwx -- "${NEW}" 2>/dev/null; rm -rf --one-file-system -- "${NEW}"; exit 0; }
+          [ -f "${NEW}/index.json" ] || drop "the build wrote no cache export into ${NEW}"
+          d2=$(sha256sum -- "${NEW}/index.json") || drop "cannot read ${NEW}/index.json"
+          d2=${d2%% *}
+          verify_gen "${NEW}" "$d2" || drop "${why}"
+          scan_gen "${NEW}" || drop "${why}"
+          if [ "$d2" = "${USED}" ]; then
+            chmod -R u+rwx -- "${NEW}" 2>/dev/null; rm -rf --one-file-system -- "${NEW}"
+            echo "kept build layers: this build exported the generation it read ($d2): kept as it was"
+          else
+            if [ -e "${CACHE_DIR}/$d2" ] || [ -L "${CACHE_DIR}/$d2" ]; then chmod -R u+rwx -- "${CACHE_DIR}/$d2" 2>/dev/null; rm -rf --one-file-system -- "${CACHE_DIR:?}/$d2"; fi
+            mv -T -- "${NEW}" "${CACHE_DIR}/$d2" || drop "cannot rename ${NEW} to ${CACHE_DIR}/$d2"
+            echo "kept build layers: generation $d2 kept (no token in its layers; index.json and every blob of the sha256 they are named by)"
+          fi
+          # the disk keeps this generation and the one this build read (a run that restores an older record still finds it); everything else goes
+          find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 ! -name "$d2" ! -name "${USED:-$d2}" -exec chmod -R u+rwx -- {} + 2>/dev/null
+          find "${CACHE_DIR}" -mindepth 1 -maxdepth 1 ! -name "$d2" ! -name "${USED:-$d2}" -exec rm -rf --one-file-system -- {} + 2>/dev/null
+          if ! { mkdir -p -- "${RECORD_DIR}" && printf '%s\n' "$d2" >"${RECORD_DIR}/digest"; }; then
+            echo "::warning::kept build layers: cannot write the record: the next run does not read this generation"; exit 0
+          fi
+          echo "digest=$d2" >>"${GITHUB_OUTPUT}"
+          exit 0
+      - name: Kept build layers, save the record (image-cache-dir)
+        if: ${{ success() && steps.keep.outputs.digest != '' && !inputs.verify-only }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/e2e-image-local-record
+          key: e2e-image-local-record-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Container environment
         if: ${{ !inputs.verify-only }}
         env:
