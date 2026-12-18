@@ -58,7 +58,7 @@
 #     is not read. Everything but that generation is removed before the build;
 #   - the build exports into <dir>/.new-<run>, made before it (a dest that cannot be made fails a build, ignore-error or not); after the token guard
 #     passes, that export is kept as <dir>/<its D> only when it verifies the same way and no layer holds a token (each layer unpacked and grepped
-#     with the guard's pattern); then its D is saved as the record. Every failure of these steps leaves the job as it was (continue-on-error):
+#     for the token's shape, see scan_gen); then its D is saved as the record. Every failure of these steps leaves the job as it was (continue-on-error):
 #     the cost is a build without kept layers.
 # What stays possible (the risk the owner accepted): a job of the row can delete or fill the directory (the next trusted build has no layers,
 # the cap of clean.sh empties it); a trusted run itself (a release PR's code before its review, or main) can keep layers that a later trusted
@@ -450,8 +450,11 @@ jobs:
             sha256sum --check --quiet --strict "$RUNNER_TEMP/e2e-image-blobs.sha256" >/dev/null 2>&1 || { why="a blob of $g is not of the sha256 it is named by"; return 1; }
             return 0
           }
-          # scan_gen DIR: 0 when no blob of DIR holds a token, read as the token guard above reads the image (grep -rIlE, its pattern): each gzip blob is a
+          # scan_gen DIR: 0 when no blob of DIR holds a token (grep -rIlE): each gzip blob is a
           # layer, unpacked alone into RUNNER_TEMP and grepped, then removed; each other blob must be JSON (the index, manifests, configs) and is grepped as it is.
+          # Its pattern is the token's shape, not the guard's bare word: `x-access-token:` followed by 20 or more token characters, or `ghs_` and 20 or more.
+          # The guard above reads only the final image and keeps the bare `x-access-token`; the layers also hold the build stage's node_modules, where a
+          # dependency's README documents the placeholder `x-access-token:<token>@git` (immo #429, run 50345721500: with the bare word no generation was ever kept).
           # 1 (the reason in why) when one matches, cannot be read, or is neither. A blob whose name is also a blob of the generation read (USED) is skipped:
           # verify_gen proved, here for DIR and in the step lc for USED, that each blob is of the sha256 it is named by, so both hold the same bytes, scanned when USED was kept.
           scan_gen() {
@@ -463,11 +466,11 @@ jobs:
               if gzip -t -- "$f" 2>/dev/null; then
                 tar -xzf "$f" -C "$s" --no-same-owner 2>/dev/null || { why="cannot unpack the layer ${f##*/}"; return 1; }
                 chmod -R u+rwX -- "$s" 2>/dev/null
-                found=$(grep -rIlE "x-access-token|ghs_[A-Za-z0-9._-]{20,}" "$s"); rc=$?
+                found=$(grep -rIlE "x-access-token:[A-Za-z0-9_]{20,}|ghs_[A-Za-z0-9._-]{20,}" "$s"); rc=$?
               else
                 c=""; IFS= read -r -n 1 c <"$f"
                 if [ "$c" != "{" ]; then why="the blob ${f##*/} is neither a gzip layer nor JSON"; return 1; fi
-                found=$(grep -lE "x-access-token|ghs_[A-Za-z0-9._-]{20,}" "$f"); rc=$?
+                found=$(grep -lE "x-access-token:[A-Za-z0-9_]{20,}|ghs_[A-Za-z0-9._-]{20,}" "$f"); rc=$?
               fi
               rm -rf --one-file-system -- "$s"
               if [ "$rc" = 0 ]; then why="the blob ${f##*/} holds a token (in: ${found//$'\n'/, })"; return 1; fi
