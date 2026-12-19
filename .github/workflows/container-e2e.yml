@@ -370,7 +370,10 @@ jobs:
           { echo "from=$from"; echo "to=$to"; echo "new=$new"; echo "used=$used"; } >>"${GITHUB_OUTPUT}"
           exit 0
       - name: Build the image with the layer cache (image-cache; private packages only as a BuildKit secret)
+        id: build_cached
         if: ${{ inputs.image-cache && !inputs.verify-only }}
+        # a failed build is built once more by the next step, which decides the job
+        continue-on-error: true
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -388,6 +391,24 @@ jobs:
           # (empty on a run that may not read or write the kept layers: no flag, no cache), as before.
           cache-from: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image' || steps.lc.outputs.from }}
           cache-to: ${{ (inputs.image-cache-dir == '' && github.event_name != 'pull_request' && 'type=gha,scope=e2e-image,mode=max,ignore-error=true') || (inputs.image-cache-dir != '' && steps.lc.outputs.to) || '' }}
+      # One more build after a failed one: on 2026-12-19 a build ended on a momentary loss of Docker Hub ("failed to fetch anonymous token ... network is
+      # unreachable", immo-plateforme run 50522036858) that the same job had reached 9 seconds before. A build that is really broken fails here again and the
+      # job is red. Same builder, so the layers the first build finished are reused. No cache-to: a build made twice exports no layer.
+      - name: Build the image once more after a failed build (image-cache)
+        if: ${{ inputs.image-cache && steps.build_cached.outcome == 'failure' && !inputs.verify-only }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        with:
+          context: ${{ inputs.working-directory }}
+          load: true
+          push: false
+          tags: e2e-app-image
+          build-args: |
+            BUILD_COMMIT=${{ steps.rev.outputs.sha }}
+            BUILD_REF=${{ github.ref_name }}
+          secret-envs: ${{ steps.app-token.outputs.token != '' && 'gh_token=GH_APP_TOKEN' || '' }}
+          cache-from: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image' || steps.lc.outputs.from }}
       - name: Build the image (private packages only as a BuildKit secret)
         if: ${{ !inputs.image-cache && !inputs.verify-only }}
         env:
