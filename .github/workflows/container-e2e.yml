@@ -29,7 +29,7 @@
 # --network host; exclude node_modules and test-results in .dockerignore (npm ci runs in the build
 # context first). E2E_SECRET (masked in the logs) is also visible to e2e-command, as $E2E_SECRET: the
 # same random per-run value the container got, e.g. e2e-command: BETTER_AUTH_SECRET="$E2E_SECRET" npx playwright test. container-env lines are passed literally
-# (no quote stripping, one line per value). One call per caller run: the artifact name is fixed.
+# (no quote stripping, one line per value). Two calls in one run need two `results-name`.
 #
 # node-modules-cache (optional, off by default): as in node-check.yml, node_modules is restored from the Actions cache
 # for the exact key (runner OS and architecture, Node version, SHA-256 of package-lock.json) and `npm ci` is skipped on a
@@ -99,6 +99,11 @@
 # publish-tested-image.yml's verify-only). The publish step then runs in `.`, because the checkout that creates working-directory did
 # not run; with the input off it runs in working-directory, as before. The postgres service still starts (it is the job's).
 #
+# Testing a package built elsewhere (optional, empty by default): with package: ghcr.io/<owner>/<name>@sha256:<64 hex> (the
+# fingerprint build-image.yml hands on) this job builds no image: it checks out the pull request's head commit, fetches that package,
+# refuses it unless its .build-info names that commit, and tests it. The caller grants this job `packages: read`. A guard step fails
+# the job when publish-image, stage-image-artifact, image-cache or verify-only is set with it.
+#
 # Token guard scope: it greps the FINAL merged filesystem of the image for `x-access-token` or the
 # installation-token shape, and fails closed if the scan cannot complete. It does NOT see a token
 # written and deleted in a later layer, files containing a NUL byte, or directories named proc, sys or
@@ -156,6 +161,14 @@ on:
         description: "true = build and test nothing: on a main push or dispatch only, with publish-image set, verify that publish-image:sha-<github.sha> exists, was built from this commit and is linux/amd64 (a 404 fails); false = as before"
         type: boolean
         default: false
+      package:
+        description: "a package to test instead of building one, by fingerprint: ghcr.io/<owner>/<name>@sha256:<64 hex>, made of the pull request's head commit; empty = build, as before"
+        type: string
+        default: ""
+      results-name:
+        description: "the name under which a red run stores its results; two calls in one run need two"
+        type: string
+        default: "e2e-results"
       stage-image-artifact:
         description: "true = do not publish: upload the tested image as the artifact tested-image-<rev sha> for publish-tested-image.yml (main push or dispatch, or a pull_request run with publish-on-pr, where the rev sha is the PR head; publish-image must be empty); false = as before"
         type: boolean
@@ -225,6 +238,20 @@ jobs:
         run: |
           echo "::error::verify-only is true and publish-image is empty: there is no tag to verify"
           exit 1
+      - name: package stands alone
+        if: inputs.package != ''
+        working-directory: .
+        env:
+          PUBLISH_IMAGE: ${{ inputs.publish-image }}
+          STAGE: ${{ inputs.stage-image-artifact }}
+          IMAGE_CACHE: ${{ inputs.image-cache }}
+          VERIFY_ONLY: ${{ inputs.verify-only }}
+        run: |
+          set -euo pipefail
+          if [ -n "${PUBLISH_IMAGE}" ] || [ "${STAGE}" = "true" ] || [ "${IMAGE_CACHE}" = "true" ] || [ "${VERIFY_ONLY}" = "true" ]; then
+            echo "::error::package is set: this job tests a package built elsewhere. Unset publish-image, stage-image-artifact, image-cache and verify-only."
+            exit 1
+          fi
       - name: The commit this run builds and tags
         id: rev
         working-directory: .
@@ -238,7 +265,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ !inputs.verify-only }}
         with:
-          ref: ${{ env.PR_PUBLISH == 'true' && steps.rev.outputs.sha || '' }}
+          ref: ${{ (env.PR_PUBLISH == 'true' && steps.rev.outputs.sha) || (inputs.package != '' && github.event.pull_request.head.sha) || '' }}
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: ${{ !inputs.verify-only }}
@@ -410,7 +437,7 @@ jobs:
           secret-envs: ${{ steps.app-token.outputs.token != '' && 'gh_token=GH_APP_TOKEN' || '' }}
           cache-from: ${{ inputs.image-cache-dir == '' && 'type=gha,scope=e2e-image' || steps.lc.outputs.from }}
       - name: Build the image (private packages only as a BuildKit secret)
-        if: ${{ !inputs.image-cache && !inputs.verify-only }}
+        if: ${{ !inputs.image-cache && inputs.package == '' && !inputs.verify-only }}
         env:
           GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           BUILD_COMMIT: ${{ steps.rev.outputs.sha }}
@@ -422,6 +449,32 @@ jobs:
           else
             docker build --build-arg BUILD_COMMIT="${BUILD_COMMIT}" --build-arg BUILD_REF="${BUILD_REF}" -t e2e-app-image .
           fi
+      - name: Fetch the package by its fingerprint
+        if: ${{ inputs.package != '' && !inputs.verify-only }}
+        env:
+          PACKAGE: ${{ inputs.package }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${PACKAGE}" =~ ^ghcr\.io/[a-z0-9._-]+(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::package is not a name with a fingerprint (ghcr.io/<owner>/<name>@sha256:<64 hex>): ${PACKAGE}"
+            exit 1
+          fi
+          if ! [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::package is set and this run has no pull request head commit to compare it with"
+            exit 1
+          fi
+          printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          trap 'docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"' EXIT
+          docker pull -q "${PACKAGE}" > /dev/null
+          have_commit="$(docker run --rm --entrypoint cat "${PACKAGE}" .build-info | jq -er '.commit' || true)"
+          if [ "${have_commit}" != "${HEAD_SHA}" ]; then
+            echo "::error::${PACKAGE} was made of ${have_commit:-an unreadable commit}, this run tests ${HEAD_SHA}"
+            exit 1
+          fi
+          docker tag "${PACKAGE}" e2e-app-image
       - name: The image's final filesystem carries no token
         if: ${{ !inputs.verify-only }}
         run: |
@@ -716,7 +769,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: e2e-results
+          name: ${{ inputs.results-name }}
           path: ${{ inputs.working-directory }}/${{ inputs.results-path }}
           retention-days: 7
           if-no-files-found: ignore

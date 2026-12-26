@@ -1,0 +1,263 @@
+# Builds a product's package ONCE for a pull request, publishes it as <image>:sha-<head sha> and hands on its fingerprint, so that every
+# test fetches that very package. It is the only shared workflow meant to publish; container-e2e.yml (input `package`) and way-back.yml
+# fetch by fingerprint.
+#
+#   build:                                              # the caller's job id: the check reads `build / build`
+#     permissions:
+#       contents: read
+#       checks: read
+#       packages: write
+#     uses: azzarabe/azzara-infra/.github/workflows/build-image.yml@main
+#     with:
+#       image: ghcr.io/azzarabe/azzara-template
+#       private-repos: azzara-auth,azzara-ai,azzara-ui
+#     secrets:
+#       AZZARA_APP_ID: ${{ secrets.AZZARA_CI_READ_APP_ID }}
+#       AZZARA_APP_PRIVATE_KEY: ${{ secrets.AZZARA_CI_READ_APP_PRIVATE_KEY }}
+#
+# Contract: the Dockerfile at the top of the repository, as for container-e2e.yml (optional BuildKit secret `gh_token`, build args
+# BUILD_COMMIT and BUILD_REF, a .build-info that names the commit).
+# Outputs: fingerprint (sha256:<64 hex>); base (the request's base commit, 40 hex, when it has exactly one successful check run of the App
+# github-actions named `tested sha256:<64 hex>`, else `none`); base_fingerprint (that fingerprint, else empty).
+# A run whose package is already in the store builds and pushes nothing: it verifies the package (this commit, linux/amd64) and hands on
+# its digest. Two runs of one commit that both find nothing each build and push; the tag then names the later one.
+# The layer cache lies in the package store (<image>:cache-<hash>), which test jobs cannot write.
+# hosts/vps-erp/owner/tests/build-image.bats runs the `run:` blocks against stand-ins.
+name: build-image
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "the image name to publish, e.g. ghcr.io/azzarabe/azzara-template; the tag is sha-<PR head sha>"
+        type: string
+        required: true
+      private-repos:
+        type: string
+        default: ""
+      app-owner:
+        description: "The account that owns the repos in private-repos (the App token's owner), as in container-e2e.yml"
+        type: string
+        default: "azzarabe"
+      runs_on:
+        description: 'JSON for the job''s runs-on: a string ("ubuntu-latest") or an array (["self-hosted","azzara-ci"])'
+        type: string
+        default: '"ubuntu-latest"'
+    secrets:
+      AZZARA_APP_ID:
+        required: false
+      AZZARA_APP_PRIVATE_KEY:
+        required: false
+    outputs:
+      fingerprint:
+        value: ${{ jobs.build.outputs.fingerprint }}
+      base:
+        value: ${{ jobs.build.outputs.base }}
+      base_fingerprint:
+        value: ${{ jobs.build.outputs.base_fingerprint }}
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 30
+    outputs:
+      fingerprint: ${{ steps.out.outputs.fingerprint }}
+      base: ${{ steps.out.outputs.base }}
+      base_fingerprint: ${{ steps.out.outputs.base_fingerprint }}
+    steps:
+      - name: Only a pull request of this repository builds
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT}" != "pull_request" ] || [ "${DRAFT}" != "false" ] || [ "${HEAD_REPO}" != "${REPO}" ]; then
+            echo "::error::build-image runs only for a pull request of this repository that is not a draft (event ${EVENT}, draft ${DRAFT}, head ${HEAD_REPO}); nothing built"
+            exit 1
+          fi
+      - name: The commit this run builds and tags
+        id: rev
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "sha=${PR_HEAD_SHA}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.rev.outputs.sha }}
+          persist-credentials: false
+      - name: Is the package of this commit there already
+        id: look
+        env:
+          IMAGE_NAME: ${{ inputs.image }}
+          TAG: sha-${{ steps.rev.outputs.sha }}
+          COMMIT: ${{ steps.rev.outputs.sha }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          repo="${IMAGE_NAME#ghcr.io/}"
+          accept='application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json'
+          # No credential goes through argv: curl takes the GITHUB_TOKEN and the bearer from a config on stdin (-K -).
+          if ! reply="$(printf 'user = "%s:%s"\n' "${ACTOR}" "${REGISTRY_TOKEN}" | curl -fsS --max-time 30 -K - "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo}:pull")"; then
+            echo "::error::the token request to ghcr.io failed"
+            exit 1
+          fi
+          if ! bearer="$(printf '%s' "${reply}" | jq -er '.token // .access_token')"; then
+            echo "::error::ghcr.io/token answered without a token"
+            exit 1
+          fi
+          echo "::add-mask::${bearer}"
+          code="$(printf 'header = "Authorization: Bearer %s"\n' "${bearer}" | curl --max-time 30 -K - -H "Accept: ${accept}" -sS -o /dev/null -w '%{http_code}' "https://ghcr.io/v2/${repo}/manifests/${TAG}")"
+          echo "tag check: HTTP ${code}"
+          if [ "${code}" = "404" ]; then
+            echo "exists=no" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${code}" != "200" ]; then
+            echo "::error::could not tell whether ${IMAGE_NAME}:${TAG} exists (HTTP ${code}); nothing built or pushed"
+            exit 1
+          fi
+          printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          trap 'docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"' EXIT
+          docker pull -q "${IMAGE_NAME}:${TAG}" > /dev/null
+          have_platform="$(docker image inspect "${IMAGE_NAME}:${TAG}" --format '{{.Os}}/{{.Architecture}}' 2>/dev/null || true)"
+          have_commit="$(docker run --rm --entrypoint cat "${IMAGE_NAME}:${TAG}" .build-info 2>/dev/null | jq -er '.commit' 2>/dev/null || true)"
+          if [ "${have_commit}" != "${COMMIT}" ] || [ "${have_platform}" != "linux/amd64" ]; then
+            echo "::error::${IMAGE_NAME}:${TAG} exists but is not this commit's linux/amd64 image (commit read: ${have_commit:-unreadable}, platform: ${have_platform:-unreadable}); nothing built or pushed"
+            exit 1
+          fi
+          digests="$(docker image inspect "${IMAGE_NAME}:${TAG}" --format '{{range .RepoDigests}}{{println .}}{{end}}')"
+          digest="$(awk -F@ -v name="${IMAGE_NAME}" '$1 == name { print $2; exit }' <<<"${digests}")"
+          if ! [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::${IMAGE_NAME}:${TAG} is there, but its digest could not be read"
+            exit 1
+          fi
+          echo "${IMAGE_NAME}:${TAG} is already published for commit ${COMMIT}: not built again"
+          { echo "exists=yes"; echo "fingerprint=${digest}"; } >> "${GITHUB_OUTPUT}"
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.look.outputs.exists == 'no' && inputs.private-repos != ''
+        id: app-token
+        with:
+          app-id: ${{ secrets.AZZARA_APP_ID }}
+          private-key: ${{ secrets.AZZARA_APP_PRIVATE_KEY }}
+          owner: ${{ inputs.app-owner }}
+          repositories: ${{ inputs.private-repos }}
+          permission-contents: read
+      - name: Configure git auth for the private @azzara/* packages
+        if: steps.look.outputs.exists == 'no' && inputs.private-repos != ''
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git config --global url."https://x-access-token:${GH_APP_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://x-access-token:${GH_APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - name: Set up buildx
+        if: steps.look.outputs.exists == 'no'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Name of the layer cache
+        if: steps.look.outputs.exists == 'no'
+        id: cache
+        env:
+          HASH: ${{ hashFiles('package.json', 'package-lock.json', 'Dockerfile') }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${HASH}" =~ ^[0-9a-f]{64}$ ]]; then echo "::error::no package.json, package-lock.json or Dockerfile to name the layer cache by"; exit 1; fi
+          echo "hash=${HASH:0:16}" >> "${GITHUB_OUTPUT}"
+      # Before the build: the layer cache lies in the same store, and with ignore-error a missing login would only show as a cache
+      # that never works.
+      - name: Log in to the store
+        if: steps.look.outputs.exists == 'no'
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+      - name: Build the image (private packages only as a BuildKit secret)
+        if: steps.look.outputs.exists == 'no'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          GH_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        with:
+          context: .
+          load: true
+          push: false
+          tags: e2e-app-image
+          build-args: |
+            BUILD_COMMIT=${{ steps.rev.outputs.sha }}
+            BUILD_REF=${{ github.ref_name }}
+          secret-envs: ${{ steps.app-token.outputs.token != '' && 'gh_token=GH_APP_TOKEN' || '' }}
+          cache-from: type=registry,ref=${{ inputs.image }}:cache-${{ steps.cache.outputs.hash }}
+          cache-to: type=registry,ref=${{ inputs.image }}:cache-${{ steps.cache.outputs.hash }},mode=max,ignore-error=true
+      - name: The image's final filesystem carries no token
+        if: steps.look.outputs.exists == 'no'
+        run: |
+          set +e
+          found="$(docker run --rm --user root --entrypoint sh e2e-app-image -c 'grep -rIlE "x-access-token|ghs_[A-Za-z0-9._-]{20,}" / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev')"
+          rc=$?
+          set -e
+          echo "token scan exit status: ${rc}"
+          if [ -n "${found}" ]; then
+            echo "::error::a GitHub token reached the image, in:"
+            printf '%s\n' "${found}"
+            exit 1
+          elif [ "${rc}" -ne 1 ]; then
+            echo "::error::the token scan did not complete (exit ${rc}); its errors are above"
+            exit 1
+          fi
+          echo "token scan: no token in the image"
+      - name: Publish
+        if: steps.look.outputs.exists == 'no'
+        id: publish
+        env:
+          IMAGE_NAME: ${{ inputs.image }}
+          TAG: sha-${{ steps.rev.outputs.sha }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          platform="$(docker image inspect e2e-app-image --format '{{.Os}}/{{.Architecture}}' 2>/dev/null || true)"
+          if [ "${platform}" != "linux/amd64" ]; then
+            echo "::error::e2e-app-image is ${platform:-unreadable}, not linux/amd64; nothing pushed"
+            exit 1
+          fi
+          printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          trap 'docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"' EXIT
+          docker tag e2e-app-image "${IMAGE_NAME}:${TAG}"
+          docker push "${IMAGE_NAME}:${TAG}" | tee "${RUNNER_TEMP}/push.log"
+          digest="$(grep -m 1 -oE 'digest: sha256:[0-9a-f]+' "${RUNNER_TEMP}/push.log" | cut -d' ' -f2 || true)"
+          if ! [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::pushed ${IMAGE_NAME}:${TAG}, but its digest could not be read"
+            exit 1
+          fi
+          echo "published ${IMAGE_NAME}:${TAG} ${digest}"
+          echo "fingerprint=${digest}" >> "${GITHUB_OUTPUT}"
+      # The base's fingerprint comes from its green check run, not from the name in the store.
+      - name: Fingerprint and base
+        id: out
+        env:
+          LOOKED: ${{ steps.look.outputs.fingerprint }}
+          PUSHED: ${{ steps.publish.outputs.fingerprint }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fingerprint="${LOOKED:-${PUSHED}}"
+          if ! [[ "${fingerprint}" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "::error::no fingerprint of this commit's package (read: ${fingerprint:-nothing})"; exit 1; fi
+          if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::no base commit of the request"; exit 1; fi
+          code="$(printf 'header = "Authorization: Bearer %s"\n' "${GH_TOKEN}" | curl --max-time 30 -sS -K - -H "Accept: application/vnd.github+json" -o "${RUNNER_TEMP}/runs.json" -w '%{http_code}' "https://api.github.com/repos/${REPO}/commits/${BASE_SHA}/check-runs?per_page=100")"
+          if [ "${code}" != "200" ]; then echo "::error::could not read the check runs of ${BASE_SHA} (HTTP ${code})"; exit 1; fi
+          if ! jq -e '(.check_runs | type) == "array" and .total_count == (.check_runs | length)' "${RUNNER_TEMP}/runs.json" > /dev/null; then
+            echo "::error::the list of check runs of ${BASE_SHA} is not whole"
+            exit 1
+          fi
+          tested="$(jq -r '[.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "success" and (.name | test("^tested sha256:[0-9a-f]{64}$")))] | if length == 1 then .[0].name else "" end' "${RUNNER_TEMP}/runs.json")"
+          if [ -n "${tested}" ]; then base="${BASE_SHA}"; base_fingerprint="${tested#tested }"; else base=none; base_fingerprint=""; fi
+          echo "package ${fingerprint}; older package with a green test: ${base} ${base_fingerprint}"
+          { echo "fingerprint=${fingerprint}"; echo "base=${base}"; echo "base_fingerprint=${base_fingerprint}"; } >> "${GITHUB_OUTPUT}"
+      - name: Log out of the store
+        if: always()
+        run: docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"

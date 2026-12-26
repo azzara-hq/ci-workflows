@@ -1,0 +1,165 @@
+# Proves that the way back works: the older package (the pull request's base, the one with a green test) still runs on the database after the
+# new package's change. Both are fetched by fingerprint (build-image.yml hands them on).
+#
+#   way-back:                                           # the caller's job id: the check reads `way-back / way back <40 hex>` or `… none`
+#     needs: [build]
+#     permissions:
+#       packages: read
+#     uses: azzarabe/azzara-infra/.github/workflows/way-back.yml@main
+#     with:
+#       image: ghcr.io/azzarabe/azzara-template
+#       package: ghcr.io/azzarabe/azzara-template@${{ needs.build.outputs.fingerprint }}
+#       base: ${{ needs.build.outputs.base }}
+#       base-package: ghcr.io/azzarabe/azzara-template@${{ needs.build.outputs.base_fingerprint }}
+#       page: /fr/notes                                 # a path behind the sign-in
+#       container-env: |
+#         BETTER_AUTH_SECRET=${E2E_SECRET}
+#
+# What it does: migrate and seed of the base, on an empty PostgreSQL 16 → migrate of the new package → seed of the base again → the BASE
+# starts: /api/health 200 naming the base, /api/health/db 200, the seeded user signs in, `page` answers that user 200.
+# With base `none` it proves nothing, says so and succeeds (a skipped job would skip the jobs that need it).
+#
+# Contract: each package carries /app/azzara.json with `migrate` and `seed` (arrays of words, run as the container's command) and serves on
+# $PORT (3000). The container gets DATABASE_URL and PORT; container-env adds lines in which ${E2E_SECRET} (random per run) and
+# ${DATABASE_URL} are substituted, as in container-e2e.yml. `seed` also gets SEED_EMAIL and SEED_PASSWORD (random per run, masked).
+# hosts/vps-erp/owner/tests/way-back.bats runs the `run:` block against stand-ins.
+name: way-back
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "the image both packages are of, e.g. ghcr.io/azzarabe/azzara-template"
+        type: string
+        required: true
+      package:
+        description: "the new package: <image>@sha256:<64 hex>"
+        type: string
+        required: true
+      base:
+        description: "build-image.yml's output base: the older commit (40 hex), or none"
+        type: string
+        required: true
+      base-package:
+        description: "the older package: <image>@sha256:<64 hex>; not read when base is none"
+        type: string
+        required: true
+      page:
+        description: "a path behind the sign-in that the signed-in user must get with 200, e.g. /fr/notes"
+        type: string
+        required: true
+      container-env:
+        type: string
+        default: ""
+      runs_on:
+        description: 'JSON for the job''s runs-on: a string ("ubuntu-latest") or an array (["self-hosted","azzara-ci"])'
+        type: string
+        default: '"ubuntu-latest"'
+
+jobs:
+  way-back:
+    name: way back ${{ inputs.base }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: e2e
+          POSTGRES_PASSWORD: e2e
+          POSTGRES_DB: e2e
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://e2e:e2e@127.0.0.1:5432/e2e
+    steps:
+      - name: The older package on the changed database
+        env:
+          IMAGE: ${{ inputs.image }}
+          PACKAGE: ${{ inputs.package }}
+          BASE: ${{ inputs.base }}
+          BASE_PACKAGE: ${{ inputs.base-package }}
+          PAGE: ${{ inputs.page }}
+          CONTAINER_ENV: ${{ inputs.container-env }}
+          REGISTRY_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          if [ "${BASE}" = "none" ]; then echo "no older package with a green test: not proven"; exit 0; fi
+          if ! [[ "${BASE}" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::base is neither none nor a commit: ${BASE:-empty}"; exit 1; fi
+          for p in "${PACKAGE}" "${BASE_PACKAGE}"; do
+            if [[ "${p}" != "${IMAGE}@"* ]] || ! [[ "${p#"${IMAGE}@"}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::not ${IMAGE} with a fingerprint (@sha256:<64 hex>): ${p}"
+              exit 1
+            fi
+          done
+          if [[ "${PAGE}" != /* ]]; then echo "::error::page is not a path: ${PAGE}"; exit 1; fi
+
+          E2E_SECRET="$(openssl rand -hex 32)"
+          SEED_PASSWORD="$(openssl rand -hex 24)"
+          # Masked before the values are written anywhere a log could take them.
+          echo "::add-mask::${E2E_SECRET}"
+          echo "::add-mask::${SEED_PASSWORD}"
+          SEED_EMAIL=essai@test.invalid
+          PORT=3000
+          export E2E_SECRET SEED_EMAIL SEED_PASSWORD
+          {
+            echo "DATABASE_URL=${DATABASE_URL}"
+            echo "PORT=${PORT}"
+            printf '%s\n' "${CONTAINER_ENV}" | envsubst '${E2E_SECRET} ${DATABASE_URL}'
+          } | sed '/^$/d' > "${RUNNER_TEMP}/way-back.env"
+
+          printf '%s' "${REGISTRY_TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          trap 'docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"' EXIT
+          docker pull -q "${BASE_PACKAGE}" > /dev/null
+          docker pull -q "${PACKAGE}" > /dev/null
+          docker logout ghcr.io || echo "::warning::docker logout ghcr.io failed"
+          trap - EXIT
+
+          # run_of PACKAGE FIELD [docker options]: the command that the package's own /app/azzara.json names under FIELD, run in it.
+          run_of() {
+            local package=$1 field=$2 open words
+            shift 2
+            open="$(docker run --rm --entrypoint cat "${package}" /app/azzara.json)"
+            if ! words="$(jq -er --arg f "${field}" '.[$f] | if type == "array" and length > 0 and all(.[]; type == "string") then .[] else error("not a command") end' <<<"${open}")"; then
+              echo "::error::${package}: /app/azzara.json has no command under ${field}"
+              return 1
+            fi
+            local -a command
+            mapfile -t command <<<"${words}"
+            echo "${field} of ${package}"
+            timeout 300 docker run --rm --network host --env-file "${RUNNER_TEMP}/way-back.env" "$@" "${package}" "${command[@]}"
+          }
+          run_of "${BASE_PACKAGE}" migrate
+          run_of "${BASE_PACKAGE}" seed -e SEED_EMAIL -e SEED_PASSWORD
+          run_of "${PACKAGE}" migrate
+          run_of "${BASE_PACKAGE}" seed -e SEED_EMAIL -e SEED_PASSWORD
+
+          docker rm -f way-back-app > /dev/null 2>&1 || true
+          trap 'rc=$?; [ "${rc}" = 0 ] || docker logs way-back-app || true; docker rm -f way-back-app > /dev/null || true' EXIT
+          docker run -d --name way-back-app --network host --env-file "${RUNNER_TEMP}/way-back.env" "${BASE_PACKAGE}"
+          url="http://127.0.0.1:${PORT}"
+          # ask URL [curl options]: the status code, 000 when there is no answer. No redirect is followed.
+          ask() { local u=$1; shift; curl -sS --max-time 10 -o "${RUNNER_TEMP}/way-back.body" -w '%{http_code}' "$@" "${u}" || true; }
+          code=000
+          for _ in $(seq 1 60); do
+            code="$(ask "${url}/api/health")"
+            [ "${code}" != "200" ] || break
+            sleep 1
+          done
+          if [ "${code}" != "200" ]; then echo "::error::the older package: /api/health answers ${code} after 60 tries"; exit 1; fi
+          commit="$(jq -er '.commit' "${RUNNER_TEMP}/way-back.body" || true)"
+          if [ "${commit}" != "${BASE}" ]; then echo "::error::the package that runs is of ${commit:-an unreadable commit}, not of the base ${BASE}"; exit 1; fi
+          code="$(ask "${url}/api/health/db")"
+          if [ "${code}" != "200" ]; then echo "::error::the older package on the changed database: /api/health/db answers ${code}"; exit 1; fi
+          jar="${RUNNER_TEMP}/way-back.cookies"
+          rm -f "${jar}"
+          code="$(jq -n '{email: env.SEED_EMAIL, password: env.SEED_PASSWORD}' | ask "${url}/api/auth/sign-in/email" -X POST -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000' --data @- -c "${jar}")"
+          if [ "${code}" != "200" ]; then echo "::error::the older package on the changed database: the sign-in answers ${code}"; exit 1; fi
+          if ! awk -F '\t' 'NF == 7 { n++ } END { exit !n }' "${jar}"; then echo "::error::the sign-in set no cookie"; exit 1; fi
+          code="$(ask "${url}${PAGE}" -b "${jar}")"
+          if [ "${code}" != "200" ]; then echo "::error::the older package on the changed database: ${PAGE} answers ${code} to the signed-in user"; exit 1; fi
+          echo "the older package ${BASE} runs on the changed database: health, database, sign-in, ${PAGE}"
