@@ -1,0 +1,3 @@
+# A change to one of these files needs the owner's yes. This file locks itself.
+/.github/CODEOWNERS @azzarabe
+/.github/ @azzarabe
